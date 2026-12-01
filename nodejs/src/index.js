@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Zero-dependency Node.js SDK for Baccarat Live Platform B2B Operator Seamless Wallet API (v1.6.0).
+// Zero-dependency Node.js SDK for Baccarat Live Platform B2B Operator Seamless Wallet API (v1.7.0).
 
 import crypto from 'node:crypto';
 import http from 'node:http';
@@ -10,6 +10,7 @@ export const MAX_DETAIL_WINDOW_MS = 604_800_000; // 7 days in ms
 export const MAX_EPOCH_MS = 8_640_000_000_000_000; // JS Date max epoch ms
 export const MAX_PAGE_SIZE = 20_000;
 export const MAX_WEBHOOK_BODY_BYTES = 1_048_576; // 1 MiB
+export const MAX_WALLET_BALANCES = 64;
 const MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024; // 16 MiB
 
 export const Environment = Object.freeze({
@@ -689,39 +690,79 @@ export class InMemoryWallet {
     this.deductedBets = new Map(); // betId -> { txId, username, currency, amountUnits, state: 'DEDUCTED'|'SETTLED'|'ROLLED_BACK' }
     for (const [username, info] of Object.entries(initialAccounts)) {
       const exponent = info.exponent ?? 2;
+      const primaryCurrency = normalizeCurrencyCode(info.currency);
       const units = decimalToLedgerUnits(info.balance ?? '0.00', exponent);
-      this.accounts.set(username, {
-        currency: String(info.currency).trim().toUpperCase(),
+      const currencies = new Map();
+      currencies.set(primaryCurrency, {
+        currency: primaryCurrency,
         exponent,
         balanceUnits: units,
+      });
+      if (Array.isArray(info.extraBalances)) {
+        for (const extra of info.extraBalances) {
+          const extraCurrency = normalizeCurrencyCode(extra.currency);
+          const extraExp = extra.exponent ?? 2;
+          currencies.set(extraCurrency, {
+            currency: extraCurrency,
+            exponent: extraExp,
+            balanceUnits: decimalToLedgerUnits(extra.balance ?? '0.00', extraExp),
+          });
+        }
+      }
+      this.accounts.set(username, {
+        currencies,
         validTokens: new Set(info.tokens ?? []),
         disabled: Boolean(info.disabled),
       });
     }
   }
 
+  addCurrency(username, currency, balance, exponent = 2) {
+    const user = this.accounts.get(username);
+    if (!user) throw new BaccaratSdkError(`Unknown account ${username}`, StatusCode.SC_USER_NOT_EXISTS);
+    const code = normalizeCurrencyCode(currency);
+    const units = decimalToLedgerUnits(balance, exponent);
+    user.currencies.set(code, {
+      currency: code,
+      exponent,
+      balanceUnits: units,
+    });
+  }
+
   registerToken(username, token) {
-    const acct = this.accounts.get(username);
-    if (!acct) throw new BaccaratSdkError(`Unknown account ${username}`, StatusCode.SC_USER_NOT_EXISTS);
-    acct.validTokens.add(token);
+    const user = this.accounts.get(username);
+    if (!user) throw new BaccaratSdkError(`Unknown account ${username}`, StatusCode.SC_USER_NOT_EXISTS);
+    user.validTokens.add(token);
   }
 
   setDisabled(username, disabled) {
-    const acct = this.accounts.get(username);
-    if (acct) acct.disabled = Boolean(disabled);
+    const user = this.accounts.get(username);
+    if (user) user.disabled = Boolean(disabled);
   }
 
   _requireAccountAndCurrency(username, currency) {
-    const acct = this.accounts.get(username);
-    if (!acct) return { error: StatusCode.SC_USER_NOT_EXISTS, message: 'User does not exist' };
-    if (acct.currency !== String(currency ?? '').trim().toUpperCase()) {
+    const user = this.accounts.get(username);
+    if (!user) return { error: StatusCode.SC_USER_NOT_EXISTS, message: 'User does not exist' };
+    const code = String(currency ?? '').trim().toUpperCase();
+    const acct = user.currencies.get(code);
+    if (!acct) {
       return { error: StatusCode.SC_WRONG_CURRENCY, message: 'Currency mismatch' };
     }
-    return { acct };
+    return { user, acct };
   }
 
-  _okEnvelope(traceId, username, acct) {
-    return walletOk(traceId, username, acct.currency, ledgerUnitsToDecimal(acct.balanceUnits, acct.exponent));
+  _okEnvelope(traceId, username, user, acct, includeBalances = false) {
+    let balances;
+    if (includeBalances && user.currencies.size > 1) {
+      balances = [];
+      for (const c of user.currencies.values()) {
+        balances.push({
+          currency: c.currency,
+          balance: ledgerUnitsToDecimal(c.balanceUnits, c.exponent),
+        });
+      }
+    }
+    return walletOk(traceId, username, acct.currency, ledgerUnitsToDecimal(acct.balanceUnits, acct.exponent), undefined, balances);
   }
 
   async onBalance(req) {
@@ -733,12 +774,12 @@ export class InMemoryWallet {
     }
     const check = this._requireAccountAndCurrency(username, currency);
     if (check.error) return { traceId, status: check.error, message: check.message };
-    const { acct } = check;
-    if (acct.disabled) return { traceId, status: StatusCode.SC_USER_DISABLED, message: 'User disabled' };
-    if (acct.validTokens.size > 0 && !acct.validTokens.has(req.token)) {
+    const { user, acct } = check;
+    if (user.disabled) return { traceId, status: StatusCode.SC_USER_DISABLED, message: 'User disabled' };
+    if (user.validTokens.size > 0 && !user.validTokens.has(req.token)) {
       return { traceId, status: StatusCode.SC_INVALID_TOKEN, message: 'Invalid launch token' };
     }
-    return this._okEnvelope(traceId, username, acct);
+    return this._okEnvelope(traceId, username, user, acct, true);
   }
 
   async onBet(req) {
@@ -752,20 +793,20 @@ export class InMemoryWallet {
     }
     const check = this._requireAccountAndCurrency(username, currency);
     if (check.error) return { traceId, status: check.error, message: check.message };
-    const { acct } = check;
+    const { user, acct } = check;
     const fp = betFingerprint(req);
     const prior = this.transactions.get(txId);
     if (prior) {
       if (prior.type !== 'BET' || prior.fingerprint !== fp) {
         return { traceId, status: StatusCode.SC_TRANSACTION_DUPLICATED, message: 'Conflicting bet payload on same transactionId' };
       }
-      return this._okEnvelope(traceId, username, acct);
+      return this._okEnvelope(traceId, username, user, acct);
     }
     if (this.deductedBets.has(betId)) {
       return { traceId, status: StatusCode.SC_TRANSACTION_DUPLICATED, message: 'Duplicate betId under different transactionId' };
     }
-    if (acct.disabled) return { traceId, status: StatusCode.SC_USER_DISABLED, message: 'User disabled' };
-    if (acct.validTokens.size > 0 && !acct.validTokens.has(req.token)) {
+    if (user.disabled) return { traceId, status: StatusCode.SC_USER_DISABLED, message: 'User disabled' };
+    if (user.validTokens.size > 0 && !user.validTokens.has(req.token)) {
       return { traceId, status: StatusCode.SC_INVALID_TOKEN, message: 'Invalid launch token' };
     }
     const stakeUnits = decimalToLedgerUnits(req.amount, acct.exponent);
@@ -778,7 +819,7 @@ export class InMemoryWallet {
     acct.balanceUnits -= stakeUnits;
     this.transactions.set(txId, { fingerprint: fp, betId, type: 'BET', emptyRollback: false });
     this.deductedBets.set(betId, { txId, username, currency: acct.currency, amountUnits: stakeUnits, state: 'DEDUCTED' });
-    return this._okEnvelope(traceId, username, acct);
+    return this._okEnvelope(traceId, username, user, acct);
   }
 
   async onBetResult(req) {
@@ -792,14 +833,14 @@ export class InMemoryWallet {
     }
     const check = this._requireAccountAndCurrency(username, currency);
     if (check.error) return { traceId, status: check.error, message: check.message };
-    const { acct } = check;
+    const { user, acct } = check;
     const fp = betResultFingerprint(req);
     const prior = this.transactions.get(txId);
     if (prior) {
       if (prior.type !== 'SETTLE' || prior.fingerprint !== fp) {
         return { traceId, status: StatusCode.SC_TRANSACTION_DUPLICATED, message: 'Conflicting bet_result payload' };
       }
-      return this._okEnvelope(traceId, username, acct);
+      return this._okEnvelope(traceId, username, user, acct);
     }
     // IMPORTANT (v1.2.0 invariant): Honor settlement for already-deducted betId even if player later logged out or was disabled!
     const origBet = this.deductedBets.get(betId);
@@ -817,7 +858,7 @@ export class InMemoryWallet {
     acct.balanceUnits += winUnits;
     origBet.state = 'SETTLED';
     this.transactions.set(txId, { fingerprint: fp, betId, type: 'SETTLE', emptyRollback: false });
-    return this._okEnvelope(traceId, username, acct);
+    return this._okEnvelope(traceId, username, user, acct);
   }
 
   async onRollback(req) {
@@ -831,7 +872,7 @@ export class InMemoryWallet {
     }
     const check = this._requireAccountAndCurrency(username, currency);
     if (check.error) return { traceId, status: check.error, message: check.message };
-    const { acct } = check;
+    const { user, acct } = check;
     const fp = rollbackFingerprint(req);
     const prior = this.transactions.get(txId);
     if (prior) {
@@ -841,7 +882,7 @@ export class InMemoryWallet {
       if (prior.emptyRollback) {
         return { traceId, status: StatusCode.SC_TRANSACTION_NOT_EXISTS, message: 'Original betId was never deducted' };
       }
-      return this._okEnvelope(traceId, username, acct);
+      return this._okEnvelope(traceId, username, user, acct);
     }
     const refundUnits = decimalToLedgerUnits(req.amount, acct.exponent);
     if (refundUnits <= 0n) {
@@ -862,7 +903,7 @@ export class InMemoryWallet {
     acct.balanceUnits += refundUnits;
     origBet.state = 'ROLLED_BACK';
     this.transactions.set(txId, { fingerprint: fp, betId, type: 'ROLLBACK', emptyRollback: false });
-    return this._okEnvelope(traceId, username, acct);
+    return this._okEnvelope(traceId, username, user, acct);
   }
 
   async onAdjustment(req) {
@@ -878,14 +919,14 @@ export class InMemoryWallet {
     }
     const check = this._requireAccountAndCurrency(username, currency);
     if (check.error) return { traceId, status: check.error, message: check.message };
-    const { acct } = check;
+    const { user, acct } = check;
     const fp = adjustmentFingerprint(req);
     const prior = this.transactions.get(txId);
     if (prior) {
       if (prior.type !== 'ADJUSTMENT' || prior.fingerprint !== fp) {
         return { traceId, status: StatusCode.SC_TRANSACTION_DUPLICATED, message: 'Conflicting adjustment payload' };
       }
-      return this._okEnvelope(traceId, username, acct);
+      return this._okEnvelope(traceId, username, user, acct);
     }
     const origBet = this.deductedBets.get(betId);
     if (!origBet) {
@@ -907,13 +948,25 @@ export class InMemoryWallet {
       acct.balanceUnits += adjUnits;
     }
     this.transactions.set(txId, { fingerprint: fp, betId, type: 'ADJUSTMENT', emptyRollback: false });
-    return this._okEnvelope(traceId, username, acct);
+    return this._okEnvelope(traceId, username, user, acct);
   }
 }
 
 const NON_NEGATIVE_DECIMAL_RE = /^[0-9]+(?:\.[0-9]+)?$/;
+const CURRENCY_CODE_RE = /^[A-Z]{3}$/;
 
-export function walletOk(traceId, username, currency, balance, timestamp = Date.now()) {
+function normalizeCurrencyCode(raw) {
+  const code = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!CURRENCY_CODE_RE.test(code)) {
+    throw new BaccaratSdkError(
+      'currency must be a 3-letter ASCII code matching ^[A-Z]{3}$',
+      'INVALID_ARGUMENT',
+    );
+  }
+  return code;
+}
+
+export function walletOk(traceId, username, currency, balance, timestamp = Date.now(), balances = undefined) {
   if (typeof balance !== 'string' || !NON_NEGATIVE_DECIMAL_RE.test(balance)) {
     throw new BaccaratSdkError(
       'walletOk balance must be a non-empty non-negative decimal string matching ^\\d+(?:\\.\\d+)?$',
@@ -921,15 +974,46 @@ export function walletOk(traceId, username, currency, balance, timestamp = Date.
     );
   }
   const ts = typeof timestamp === 'number' && Number.isFinite(timestamp) ? Math.trunc(timestamp) : Date.now();
+  const data = {
+    username: String(username ?? ''),
+    currency: String(currency ?? ''),
+    balance,
+    timestamp: ts,
+  };
+  if (balances !== undefined && balances !== null) {
+    if (!Array.isArray(balances)) {
+      throw new BaccaratSdkError('walletOk balances must be an array of { currency, balance }', 'INVALID_ARGUMENT');
+    }
+    if (balances.length > MAX_WALLET_BALANCES) {
+      throw new BaccaratSdkError(`walletOk balances exceeds max ${MAX_WALLET_BALANCES} items`, 'INVALID_ARGUMENT');
+    }
+    if (balances.length > 0) {
+      const seen = new Set();
+      const normalized = [];
+      for (const item of balances) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          throw new BaccaratSdkError('walletOk balances item must be an object { currency, balance }', 'INVALID_ARGUMENT');
+        }
+        const code = normalizeCurrencyCode(item.currency);
+        if (seen.has(code)) {
+          throw new BaccaratSdkError(`walletOk balances contains duplicate currency: ${code}`, 'INVALID_ARGUMENT');
+        }
+        if (typeof item.balance !== 'string' || !NON_NEGATIVE_DECIMAL_RE.test(item.balance)) {
+          throw new BaccaratSdkError(
+            `walletOk balances[${code}] balance must be a non-empty non-negative decimal string matching ^\\d+(?:\\.\\d+)?$`,
+            'INVALID_ARGUMENT',
+          );
+        }
+        seen.add(code);
+        normalized.push({ currency: code, balance: item.balance });
+      }
+      data.balances = normalized;
+    }
+  }
   return {
     traceId: String(traceId ?? ''),
     status: StatusCode.SC_OK,
-    data: {
-      username: String(username ?? ''),
-      currency: String(currency ?? ''),
-      balance,
-      timestamp: ts,
-    },
+    data,
   };
 }
 

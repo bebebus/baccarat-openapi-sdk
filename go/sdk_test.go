@@ -1210,3 +1210,114 @@ func TestV160BalanceNotifyCcuPaginationAndDeterministicEndRound(t *testing.T) {
 		t.Fatalf("bet_result isEndRound=1 without X-Timestamp failed: %+v", r)
 	}
 }
+
+func TestV170MultiCurrencyWalletBalancesAndSharedToken(t *testing.T) {
+	legacy := WalletOK("t_go_v17_legacy", "p_mc", "USD", "1000.00", 1763612000000)
+	legacyRaw, _ := json.Marshal(legacy)
+	if strings.Contains(string(legacyRaw), `"balances"`) {
+		t.Fatalf("expected legacy WalletOK to omit balances, got %s", string(legacyRaw))
+	}
+
+	multi := WalletOKWithBalances("t_go_v17_multi", "p_mc", "USD", "1000.00", []WalletBalanceItem{
+		{Currency: " usd ", Balance: "1000.00"},
+		{Currency: "cny", Balance: "7200.00"},
+		{Currency: "JPY", Balance: "150000"},
+	}, 1763612000000)
+	if len(multi.Data.Balances) != 3 || multi.Data.Balances[0].Currency != "USD" || multi.Data.Balances[1].Currency != "CNY" || multi.Data.Balances[2].Balance != "150000" {
+		t.Fatalf("unexpected multi balances: %+v", multi.Data.Balances)
+	}
+
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("expected panic for %s", name)
+			}
+		}()
+		fn()
+	}
+	over64 := make([]WalletBalanceItem, 65)
+	for i := range over64 {
+		over64[i] = WalletBalanceItem{Currency: string([]byte{byte('A' + i/26), byte('A' + i%26), 'A'}), Balance: "1.00"}
+	}
+	mustPanic("shortCurrency", func() { WalletOKWithBalances("t", "u", "USD", "1.00", []WalletBalanceItem{{Currency: "US", Balance: "1.00"}}, 1) })
+	mustPanic("negBalance", func() { WalletOKWithBalances("t", "u", "USD", "1.00", []WalletBalanceItem{{Currency: "USD", Balance: "-1.00"}}, 1) })
+	mustPanic("dupCurrency", func() { WalletOKWithBalances("t", "u", "USD", "1.00", []WalletBalanceItem{{Currency: "USD", Balance: "1.00"}, {Currency: "usd", Balance: "2.00"}}, 1) })
+	mustPanic("over64", func() { WalletOKWithBalances("t", "u", "USD", "1.00", over64, 1) })
+
+	apiKey := "ak_v170_go_multicurrency_0001"
+	secret := "dGVzdF9zZWNyZXRfNDBfY2hhcnNfYmFzZTY0dXJsX2s"
+	tok := "b2bt_v17_go_multicurrency_0123456789abcdef0123456"
+	wallet, err := NewInMemoryWallet(map[string]AccountInit{
+		"p_mc": {
+			Currency: "USD",
+			Balance:  "1000.00",
+			Exponent: 2,
+			Tokens:   []string{tok},
+			ExtraBalances: []AccountBalanceInit{
+				{Currency: "CNY", Balance: "7200.00", Exponent: 2},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wallet.AddCurrency("p_mc", "JPY", "50000", 0); err != nil {
+		t.Fatal(err)
+	}
+	disp, err := NewWebhookDispatcher(apiKey, secret, wallet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(disp)
+	defer srv.Close()
+
+	callWh := func(route string, payload any) WalletResponse {
+		raw, _ := marshalNoEscapeHTML(payload)
+		sig, _ := SignBody(raw, secret)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+route, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-API-Key", apiKey)
+		req.Header.Set("X-Signature", sig)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out WalletResponse
+		if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	balUsd := callWh("/wallet/balance", WalletBalanceRequest{TraceID: "t_go_mc_1", Username: "p_mc", Currency: "USD", Token: tok})
+	if balUsd.Status != SC_OK || balUsd.Data.Balance != "1000.00" || len(balUsd.Data.Balances) != 3 {
+		t.Fatalf("unexpected balUsd: %+v", balUsd)
+	}
+	if balEur := callWh("/wallet/balance", WalletBalanceRequest{TraceID: "t_go_mc_2", Username: "p_mc", Currency: "EUR", Token: tok}); balEur.Status != SC_WRONG_CURRENCY {
+		t.Fatalf("expected SC_WRONG_CURRENCY, got %+v", balEur)
+	}
+	betJpy := callWh("/wallet/bet", WalletBetRequest{
+		TraceID: "t_go_mc_bet", Username: "p_mc", TransactionID: "bet_go_mc_jpy_1",
+		BetID: "tkt_go_mc_jpy_1", ExternalTransactionID: "tkt_go_mc_jpy_1", RoundID: "rnd_go_mc_1",
+		Amount: "1000", Currency: "JPY", Token: tok, GameCode: "BACCARAT:T-A2", Timestamp: 1764200000100,
+	})
+	if betJpy.Status != SC_OK || betJpy.Data.Balance != "49000" || len(betJpy.Data.Balances) != 0 {
+		t.Fatalf("unexpected betJpy: %+v", betJpy)
+	}
+	stlJpy := callWh("/wallet/bet_result", WalletBetResultRequest{
+		TraceID: "t_go_mc_stl", Username: "p_mc", TransactionID: "stl_go_mc_jpy_1",
+		BetID: "tkt_go_mc_jpy_1", ExternalTransactionID: "tkt_go_mc_jpy_1", RoundID: "rnd_go_mc_1",
+		BetAmount: "1000", WinAmount: "2000", EffectiveTurnover: "1000", WinLoss: "1000",
+		JackpotAmount: "0", ResultType: "WIN", IsFreespin: 0, IsEndRound: 1,
+		Currency: "JPY", Token: tok, GameCode: "BACCARAT:T-A2", BetTime: 1764200000100, SettledTime: 1764200000400,
+	})
+	if stlJpy.Status != SC_OK || stlJpy.Data.Balance != "51000" {
+		t.Fatalf("unexpected stlJpy: %+v", stlJpy)
+	}
+	balAfter := callWh("/wallet/balance", WalletBalanceRequest{TraceID: "t_go_mc_3", Username: "p_mc", Currency: "CNY", Token: tok})
+	if balAfter.Status != SC_OK || balAfter.Data.Balance != "7200.00" || balAfter.Data.Balances[2].Balance != "51000" {
+		t.Fatalf("unexpected balAfter: %+v", balAfter)
+	}
+}

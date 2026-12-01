@@ -1,6 +1,6 @@
 > [中文](./INTERFACES.md) | English
 
-# B2B Operator Seamless Wallet Endpoints & Status Codes (v1.6.0)
+# B2B Operator Seamless Wallet Endpoints & Status Codes (v1.7.0)
 
 Interactive Explorer & OpenAPI 3.1 Spec: `https://openapi.lt.cniia.cloud`
 
@@ -9,8 +9,8 @@ Interactive Explorer & OpenAPI 3.1 Spec: `https://openapi.lt.cniia.cloud`
 All endpoints accept `POST` JSON signed with `X-API-Key` and `X-Signature` (plus optional `X-Timestamp` anti-replay within `±300s`), returning `{ traceId, status: "SC_OK", data }` on `HTTP 200` or `{ traceId, status: "SC_*", message, validation? }` on error (`HTTP 200` by default — in `v1.6.0+`, `/operator/v1/*` `body-parser` malformed JSON / `> 100 KB` / unsupported encoding errors also normalize to `HTTP 200` `SC_INVALID_REQUEST`; `POST /operator/v1/player/status` additionally returns structured JSON error envelopes with `HTTP 403` `SC_USER_DISABLED` / `PLATFORM_RISK_LOCKED`, `HTTP 409` `SC_INVALID_REQUEST` / `PNL_CAP_BREACHED_RESET_REQUIRED`, or `HTTP 400` `SC_INVALID_REQUEST`, all parsed into typed API errors across all 7 SDKs):
 
 1. **`POST /operator/v1/ping`** (`ping` / `ping` / `Ping`): Authenticated credential & IP allowlist self-test (`operatorId, operatorName, callerIp, callbackConfigured, serverTime`).
-2. **`POST /operator/v1/game/tables`** (`listTables` / `list_tables` / `ListTables`): Lists permitted live tables with operating `currency`, dynamic `minBet`/`maxBet`/`chipUnit`, `status`, and `coverImageUrl`.
-3. **`POST /operator/v1/game/url`** (`createGameUrl` / `create_game_url` / `CreateGameUrl`): Issues a single-use launch URL (`gameUrl`) and 53-char `b2bt_<48hex>` wallet token (`entryMode`: `lobby | table | table_locked`).
+2. **`POST /operator/v1/game/tables`** (`listTables` / `list_tables` / `ListTables`): Lists all permitted live tables with effective `currency`, dynamic `minBet`/`maxBet`/`chipUnit`, `status`, and `coverImageUrl` (`v1.7.0+`: optional `currency` prices limits for all permitted tables without filtering out tables by default currency).
+3. **`POST /operator/v1/game/url`** (`createGameUrl` / `create_game_url` / `CreateGameUrl`): Issues a single-use launch URL (`gameUrl`) and 53-char `b2bt_<48hex>` wallet token (`entryMode`: `lobby | table | table_locked`; `v1.7.0+` supports cross-currency table launches and strict fail-closed `table_locked` lobby isolation).
 4. **`POST /operator/v1/game/terminate`** (`terminateSessions` / `terminate_sessions` / `TerminateSessions`): Revokes active sessions and unused launch tokens (`scope`: `USER | ALL`).
 5. **`POST /operator/v1/player/status`** (`updatePlayerStatus` / `update_player_status` / `UpdatePlayerStatus`): Queries (`GET`) or updates (`SET`) `ACTIVE | DISABLED` login status, view-only `bettingEnabled` switch, and atomic `resetPnlWindow: true` PnL auto-stop reset (`revokedSessions`, `rgRestricted`, `statusReason`; HTTP `403` on platform risk lock, HTTP `409` when `resetPnlWindow: true` is required).
 6. **`POST /operator/v1/player/limits`** (`updatePlayerLimits` / `update_player_limits` / `UpdatePlayerLimits`): Queries (`GET`), sets (`SET`), or clears (`CLEAR`) per-player dynamic bet/loss limits & chips bounded beneath the operator risk template.
@@ -25,7 +25,7 @@ All endpoints accept `POST` JSON signed with `X-API-Key` and `X-Signature` (plus
 
 Every SDK ships a framework-agnostic `WebhookDispatcher` and `InMemoryWallet` reference store handling:
 
-1. **`POST /wallet/balance`** — Read-only balance check (`SC_OK` + `data.balance`).
+1. **`POST /wallet/balance`** — Read-only balance check (`SC_OK` + `data.balance`, plus optional `v1.7.0+` `data.balances: [{ currency, balance }]` up to 64 items for lobby & in-game currency switching; the same `b2bt_` token is shared across all returned currencies).
 2. **`POST /wallet/bet`** — Idempotent stake deduction by `transactionId = bet_<32hex>`.
 3. **`POST /wallet/bet_result`** — Per-ticket settlement by `transactionId = stl_<32hex>` (`WIN` = stake + netPayout; Tie `PUSH` also sends `resultType = "WIN"` with `winAmount = betAmount`, `winLoss = "0.00"` or `"0"` for 0-decimal currencies like `JPY`, `effectiveTurnover = "0.00"` / `"0"`; `LOSE` = `"0.00"` / `"0"` — **never compare zero with `=== "0.00"`**; in `v1.6.0+` multi-bet rounds are delivered serially per player on the happy path with **`isEndRound: 1` ONLY on the last non-`REJECTED` ticket** and `0` on earlier tickets across initial delivery and retries; honor settled tickets even if player session expired).
 4. **`POST /wallet/rollback`** — Void/late-close refund by `transactionId = rb_<betId>` or `late_<betTxId>` (returns `SC_TRANSACTION_NOT_EXISTS` empty-success when original `betId` was never debited).

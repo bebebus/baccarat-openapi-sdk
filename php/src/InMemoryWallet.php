@@ -6,30 +6,58 @@ namespace Bebebus\BaccaratSdk;
 
 final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHandlerInterface
 {
-    /** @var array<string, array{currency: string, exponent: int, balanceUnits: string, tokens: array<string, bool>, disabled: bool}> */
+    /** @var array<string, array{currencies: array<string, array{currency: string, exponent: int, balanceUnits: string}>, tokens: array<string, bool>, disabled: bool}> */
     private array $accounts = [];
     /** @var array<string, array{type: string, fp: string, empty: bool}> */
     private array $transactions = [];
     /** @var array<string, array{txId: string, username: string, currency: string, stake: string, state: string}> */
     private array $deductedBets = [];
 
-    /** @param array<string, array{currency: string, balance?: string, exponent?: int, tokens?: list<string>, disabled?: bool}> $initial */
+    /** @param array<string, array{currency: string, balance?: string, exponent?: int, tokens?: list<string>, disabled?: bool, extraBalances?: list<array{currency: string, balance?: string, exponent?: int}>}> $initial */
     public function __construct(array $initial = [])
     {
         foreach ($initial as $username => $info) {
             $exp = (int) ($info['exponent'] ?? 2);
+            $primaryCur = WalletResponse::normalizeCurrencyCode((string) $info['currency']);
             $tokens = [];
             foreach (($info['tokens'] ?? []) as $t) {
                 $tokens[(string) $t] = true;
             }
+            $currencies = [
+                $primaryCur => [
+                    'currency' => $primaryCur,
+                    'exponent' => $exp,
+                    'balanceUnits' => Money::decimalToLedgerUnits((string) ($info['balance'] ?? '0.00'), $exp),
+                ],
+            ];
+            foreach (($info['extraBalances'] ?? []) as $extra) {
+                $ecur = WalletResponse::normalizeCurrencyCode((string) $extra['currency']);
+                $eexp = (int) ($extra['exponent'] ?? 2);
+                $currencies[$ecur] = [
+                    'currency' => $ecur,
+                    'exponent' => $eexp,
+                    'balanceUnits' => Money::decimalToLedgerUnits((string) ($extra['balance'] ?? '0.00'), $eexp),
+                ];
+            }
             $this->accounts[$username] = [
-                'currency' => strtoupper(trim((string) $info['currency'])),
-                'exponent' => $exp,
-                'balanceUnits' => Money::decimalToLedgerUnits((string) ($info['balance'] ?? '0.00'), $exp),
+                'currencies' => $currencies,
                 'tokens' => $tokens,
                 'disabled' => (bool) ($info['disabled'] ?? false),
             ];
         }
+    }
+
+    public function addCurrency(string $username, string $currency, string $balance, int $exponent = 2): void
+    {
+        if (!isset($this->accounts[$username])) {
+            throw new BaccaratSdkException('Unknown account ' . $username, StatusCode::SC_USER_NOT_EXISTS);
+        }
+        $code = WalletResponse::normalizeCurrencyCode($currency);
+        $this->accounts[$username]['currencies'][$code] = [
+            'currency' => $code,
+            'exponent' => $exponent,
+            'balanceUnits' => Money::decimalToLedgerUnits($balance, $exponent),
+        ];
     }
 
     public function setDisabled(string $username, bool $disabled): void
@@ -40,14 +68,27 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
     }
 
     /** @return array<string, mixed> */
-    private function okEnvelope(string $traceId, string $username): array
+    private function okEnvelope(string $traceId, string $username, string $currency, bool $includeBalances = false): array
     {
-        $acct = $this->accounts[$username];
+        $user = $this->accounts[$username];
+        $acct = $user['currencies'][$currency];
+        $balances = null;
+        if ($includeBalances && count($user['currencies']) > 1) {
+            $balances = [];
+            foreach ($user['currencies'] as $c) {
+                $balances[] = [
+                    'currency' => $c['currency'],
+                    'balance' => Money::ledgerUnitsToDecimal($c['balanceUnits'], $c['exponent']),
+                ];
+            }
+        }
         return WalletResponse::ok(
             $traceId,
             $username,
             $acct['currency'],
-            Money::ledgerUnitsToDecimal($acct['balanceUnits'], $acct['exponent'])
+            Money::ledgerUnitsToDecimal($acct['balanceUnits'], $acct['exponent']),
+            null,
+            $balances
         );
     }
 
@@ -56,7 +97,8 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if (!isset($this->accounts[$username])) {
             return StatusCode::SC_USER_NOT_EXISTS;
         }
-        if ($this->accounts[$username]['currency'] !== strtoupper(trim($currency))) {
+        $code = strtoupper(trim($currency));
+        if (!isset($this->accounts[$username]['currencies'][$code])) {
             return StatusCode::SC_WRONG_CURRENCY;
         }
         return null;
@@ -96,19 +138,20 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($username === null || $username === '' || $currency === null || $currency === '') {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'username and currency are required'];
         }
-        $err = $this->checkAccount($username, $currency);
+        $code = strtoupper($currency);
+        $err = $this->checkAccount($username, $code);
         if ($err !== null) {
             return ['traceId' => $traceId, 'status' => $err, 'message' => 'Account check failed'];
         }
-        $acct = $this->accounts[$username];
-        if ($acct['disabled']) {
+        $user = $this->accounts[$username];
+        if ($user['disabled']) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_USER_DISABLED, 'message' => 'User disabled'];
         }
         $tok = $req['token'] ?? null;
-        if ($acct['tokens'] !== [] && (!is_string($tok) || !isset($acct['tokens'][$tok]))) {
+        if ($user['tokens'] !== [] && (!is_string($tok) || !isset($user['tokens'][$tok]))) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_TOKEN, 'message' => 'Invalid token'];
         }
-        return $this->okEnvelope($traceId, $username);
+        return $this->okEnvelope($traceId, $username, $code, true);
     }
 
     /** @param array<string, mixed> $req @return array<string, mixed> */
@@ -123,7 +166,8 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($txId === null || $txId === '' || $betId === null || $betId === '' || $username === null || $username === '' || $currency === null || $currency === '' || $amount === null || trim($amount) === '') {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'Missing required bet fields'];
         }
-        $err = $this->checkAccount($username, $currency);
+        $code = strtoupper($currency);
+        $err = $this->checkAccount($username, $code);
         if ($err !== null) {
             return ['traceId' => $traceId, 'status' => $err, 'message' => 'Account check failed'];
         }
@@ -132,17 +176,18 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
             if ($this->transactions[$txId]['type'] !== 'BET' || $this->transactions[$txId]['fp'] !== $fp) {
                 return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_DUPLICATED, 'message' => 'Conflict'];
             }
-            return $this->okEnvelope($traceId, $username);
+            return $this->okEnvelope($traceId, $username, $code);
         }
         if (isset($this->deductedBets[$betId])) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_DUPLICATED, 'message' => 'Duplicate betId'];
         }
-        $acct = $this->accounts[$username];
-        if ($acct['disabled']) {
+        $user = $this->accounts[$username];
+        $acct = $user['currencies'][$code];
+        if ($user['disabled']) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_USER_DISABLED, 'message' => 'User disabled'];
         }
         $tok = $req['token'] ?? null;
-        if ($acct['tokens'] !== [] && (!is_string($tok) || !isset($acct['tokens'][$tok]))) {
+        if ($user['tokens'] !== [] && (!is_string($tok) || !isset($user['tokens'][$tok]))) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_TOKEN, 'message' => 'Invalid token'];
         }
         $stake = Money::decimalToLedgerUnits($amount, $acct['exponent']);
@@ -152,7 +197,7 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if (Money::compareUnsignedUnits($acct['balanceUnits'], $stake) < 0) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INSUFFICIENT_FUNDS, 'message' => 'Insufficient funds'];
         }
-        $this->accounts[$username]['balanceUnits'] = Money::subUnsignedUnits($acct['balanceUnits'], $stake);
+        $this->accounts[$username]['currencies'][$code]['balanceUnits'] = Money::subUnsignedUnits($acct['balanceUnits'], $stake);
         $this->transactions[$txId] = ['type' => 'BET', 'fp' => $fp, 'empty' => false];
         $this->deductedBets[$betId] = [
             'txId' => $txId,
@@ -161,7 +206,7 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
             'stake' => $stake,
             'state' => 'DEDUCTED',
         ];
-        return $this->okEnvelope($traceId, $username);
+        return $this->okEnvelope($traceId, $username, $code);
     }
 
     /** @param array<string, mixed> $req @return array<string, mixed> */
@@ -177,7 +222,8 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($txId === null || $txId === '' || $betId === null || $betId === '' || $username === null || $username === '' || $currency === null || $currency === '' || $betAmount === null || trim($betAmount) === '' || $winAmount === null || trim($winAmount) === '') {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'Missing required bet_result fields'];
         }
-        $err = $this->checkAccount($username, $currency);
+        $code = strtoupper($currency);
+        $err = $this->checkAccount($username, $code);
         if ($err !== null) {
             return ['traceId' => $traceId, 'status' => $err, 'message' => 'Account check failed'];
         }
@@ -186,12 +232,12 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
             if ($this->transactions[$txId]['type'] !== 'SETTLE' || $this->transactions[$txId]['fp'] !== $fp) {
                 return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_DUPLICATED, 'message' => 'Conflict'];
             }
-            return $this->okEnvelope($traceId, $username);
+            return $this->okEnvelope($traceId, $username, $code);
         }
         if (!isset($this->deductedBets[$betId])) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_NOT_EXISTS, 'message' => 'Original betId missing'];
         }
-        $acct = $this->accounts[$username];
+        $acct = $this->accounts[$username]['currencies'][$code];
         $orig = $this->deductedBets[$betId];
         $betUnits = Money::decimalToLedgerUnits($betAmount, $acct['exponent']);
         $winUnits = Money::decimalToLedgerUnits($winAmount, $acct['exponent']);
@@ -201,10 +247,10 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($orig['state'] !== 'DEDUCTED') {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_DUPLICATED, 'message' => 'betId already finalized'];
         }
-        $this->accounts[$username]['balanceUnits'] = Money::addUnsignedUnits($acct['balanceUnits'], $winUnits);
+        $this->accounts[$username]['currencies'][$code]['balanceUnits'] = Money::addUnsignedUnits($acct['balanceUnits'], $winUnits);
         $this->deductedBets[$betId]['state'] = 'SETTLED';
         $this->transactions[$txId] = ['type' => 'SETTLE', 'fp' => $fp, 'empty' => false];
-        return $this->okEnvelope($traceId, $username);
+        return $this->okEnvelope($traceId, $username, $code);
     }
 
     /** @param array<string, mixed> $req @return array<string, mixed> */
@@ -219,7 +265,8 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($txId === null || $txId === '' || $betId === null || $betId === '' || $username === null || $username === '' || $currency === null || $currency === '' || $amount === null || trim($amount) === '') {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'Missing required rollback fields'];
         }
-        $err = $this->checkAccount($username, $currency);
+        $code = strtoupper($currency);
+        $err = $this->checkAccount($username, $code);
         if ($err !== null) {
             return ['traceId' => $traceId, 'status' => $err, 'message' => 'Account check failed'];
         }
@@ -231,9 +278,9 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
             if ($this->transactions[$txId]['empty']) {
                 return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_NOT_EXISTS, 'message' => 'Never deducted'];
             }
-            return $this->okEnvelope($traceId, $username);
+            return $this->okEnvelope($traceId, $username, $code);
         }
-        $acct = $this->accounts[$username];
+        $acct = $this->accounts[$username]['currencies'][$code];
         $refund = Money::decimalToLedgerUnits($amount, $acct['exponent']);
         if (Money::compareUnsignedUnits($refund, '0') <= 0) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'Rollback amount must be positive'];
@@ -249,10 +296,10 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($orig['state'] !== 'DEDUCTED') {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_DUPLICATED, 'message' => 'betId already finalized'];
         }
-        $this->accounts[$username]['balanceUnits'] = Money::addUnsignedUnits($acct['balanceUnits'], $refund);
+        $this->accounts[$username]['currencies'][$code]['balanceUnits'] = Money::addUnsignedUnits($acct['balanceUnits'], $refund);
         $this->deductedBets[$betId]['state'] = 'ROLLED_BACK';
         $this->transactions[$txId] = ['type' => 'ROLLBACK', 'fp' => $fp, 'empty' => false];
-        return $this->okEnvelope($traceId, $username);
+        return $this->okEnvelope($traceId, $username, $code);
     }
 
     /** @param array<string, mixed> $req @return array<string, mixed> */
@@ -270,7 +317,8 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
         if ($txId === null || $txId === '' || $betId === null || $betId === '' || $username === null || $username === '' || $currency === null || $currency === '' || $reasonCode === null || $reasonCode === '' || $amount === null || trim($amount) === '' || ($direction !== 'CREDIT' && $direction !== 'DEBIT')) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'Missing or invalid adjustment fields'];
         }
-        $err = $this->checkAccount($username, $currency);
+        $code = strtoupper($currency);
+        $err = $this->checkAccount($username, $code);
         if ($err !== null) {
             return ['traceId' => $traceId, 'status' => $err, 'message' => 'Account check failed'];
         }
@@ -279,12 +327,12 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
             if ($this->transactions[$txId]['type'] !== 'ADJUSTMENT' || $this->transactions[$txId]['fp'] !== $fp) {
                 return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_DUPLICATED, 'message' => 'Conflict'];
             }
-            return $this->okEnvelope($traceId, $username);
+            return $this->okEnvelope($traceId, $username, $code);
         }
         if (!isset($this->deductedBets[$betId])) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_TRANSACTION_NOT_EXISTS, 'message' => 'Original betId missing'];
         }
-        $acct = $this->accounts[$username];
+        $acct = $this->accounts[$username]['currencies'][$code];
         $orig = $this->deductedBets[$betId];
         if ($orig['username'] !== $username || $orig['currency'] !== $acct['currency']) {
             return ['traceId' => $traceId, 'status' => StatusCode::SC_INVALID_REQUEST, 'message' => 'Adjustment mismatch'];
@@ -297,11 +345,11 @@ final class InMemoryWallet implements WalletHandlerInterface, WalletAdjustmentHa
             if (Money::compareUnsignedUnits($acct['balanceUnits'], $adjUnits) < 0) {
                 return ['traceId' => $traceId, 'status' => StatusCode::SC_INSUFFICIENT_FUNDS, 'message' => 'Insufficient funds'];
             }
-            $this->accounts[$username]['balanceUnits'] = Money::subUnsignedUnits($acct['balanceUnits'], $adjUnits);
+            $this->accounts[$username]['currencies'][$code]['balanceUnits'] = Money::subUnsignedUnits($acct['balanceUnits'], $adjUnits);
         } else {
-            $this->accounts[$username]['balanceUnits'] = Money::addUnsignedUnits($acct['balanceUnits'], $adjUnits);
+            $this->accounts[$username]['currencies'][$code]['balanceUnits'] = Money::addUnsignedUnits($acct['balanceUnits'], $adjUnits);
         }
         $this->transactions[$txId] = ['type' => 'ADJUSTMENT', 'fp' => $fp, 'empty' => false];
-        return $this->okEnvelope($traceId, $username);
+        return $this->okEnvelope($traceId, $username, $code);
     }
 }

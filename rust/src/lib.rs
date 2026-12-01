@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Zero-crate Rust SDK for Baccarat Live Platform B2B Operator Seamless Wallet API (v1.6.0).
+//! Zero-crate Rust SDK for Baccarat Live Platform B2B Operator Seamless Wallet API (v1.7.0).
 
 pub mod crypto;
 mod curl_ffi;
@@ -804,6 +804,23 @@ impl Client {
 
 // ── 5. Seamless Wallet Pluggable WalletHandler, WebhookDispatcher & InMemoryWallet ─
 
+pub const MAX_WALLET_BALANCES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletBalanceItem {
+    pub currency: String,
+    pub balance: String,
+}
+
+fn normalize_currency_code(raw: &str) -> Option<String> {
+    let code = raw.trim().to_ascii_uppercase();
+    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_uppercase()) {
+        Some(code)
+    } else {
+        None
+    }
+}
+
 fn is_valid_non_negative_decimal(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -836,9 +853,29 @@ pub fn wallet_ok(
     balance: &str,
     timestamp_ms: Option<i64>,
 ) -> Json {
+    wallet_ok_with_balances(trace_id, username, currency, balance, &[], timestamp_ms)
+}
+
+/// Constructs a `v1.7.0` `SC_OK` wallet response envelope with optional multi-currency `data.balances[]`.
+/// When `balances` is empty, `data.balances` is omitted for full `v1.6.0` wire compatibility.
+///
+/// # Panics
+/// Panics on invalid decimal balance, non-3-letter currency code, duplicate currency, or `> 64` entries.
+pub fn wallet_ok_with_balances(
+    trace_id: &str,
+    username: &str,
+    currency: &str,
+    balance: &str,
+    balances: &[WalletBalanceItem],
+    timestamp_ms: Option<i64>,
+) -> Json {
     assert!(
         is_valid_non_negative_decimal(balance),
         "wallet_ok balance must be a non-empty non-negative decimal string matching ^\\d+(?:\\.\\d+)?$"
+    );
+    assert!(
+        balances.len() <= MAX_WALLET_BALANCES,
+        "wallet_ok_with_balances balances exceeds max 64 items"
     );
     let ts = timestamp_ms.unwrap_or_else(|| {
         SystemTime::now()
@@ -851,6 +888,28 @@ pub fn wallet_ok(
     data.set("currency", Json::Str(currency.into()));
     data.set("balance", Json::Str(balance.into()));
     data.set("timestamp", Json::Int(ts));
+    if !balances.is_empty() {
+        let mut seen = HashSet::with_capacity(balances.len());
+        let mut arr = Vec::with_capacity(balances.len());
+        for item in balances {
+            let code = normalize_currency_code(&item.currency)
+                .expect("wallet_ok_with_balances currency must match ^[A-Z]{3}$");
+            assert!(
+                seen.insert(code.clone()),
+                "wallet_ok_with_balances duplicate currency: {}",
+                code
+            );
+            assert!(
+                is_valid_non_negative_decimal(&item.balance),
+                "wallet_ok_with_balances item balance must be a non-empty non-negative decimal string"
+            );
+            let mut row = Json::object();
+            row.set("currency", Json::Str(code));
+            row.set("balance", Json::Str(item.balance.clone()));
+            arr.push(row);
+        }
+        data.set("balances", Json::Arr(arr));
+    }
     let mut r = Json::object();
     r.set("traceId", Json::Str(trace_id.into()));
     r.set("status", Json::Str(status_code::SC_OK.into()));
@@ -891,10 +950,15 @@ pub trait WalletHandler: Send + Sync {
     }
 }
 
-struct Acct {
+struct SubAcct {
     currency: String,
     exponent: i32,
     units: i128,
+}
+
+struct Acct {
+    order: Vec<String>,
+    currencies: HashMap<String, SubAcct>,
     tokens: HashSet<String>,
     disabled: bool,
 }
@@ -954,16 +1018,54 @@ impl InMemoryWallet {
         exponent: i32,
         tokens: &[&str],
     ) -> Result<(), SdkError> {
+        let code = normalize_currency_code(currency)
+            .ok_or_else(|| SdkError::Argument("currency must match ^[A-Z]{3}$".into()))?;
         let units = decimal_to_ledger_units(balance, exponent, false)?;
         let mut st = self.inner.lock().unwrap();
+        let mut currencies = HashMap::new();
+        currencies.insert(
+            code.clone(),
+            SubAcct {
+                currency: code.clone(),
+                exponent,
+                units,
+            },
+        );
         st.accounts.insert(
             username.to_string(),
             Acct {
-                currency: currency.trim().to_ascii_uppercase(),
-                exponent,
-                units,
+                order: vec![code],
+                currencies,
                 tokens: tokens.iter().map(|s| (*s).to_string()).collect(),
                 disabled: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn add_currency(
+        &self,
+        username: &str,
+        currency: &str,
+        balance: &str,
+        exponent: i32,
+    ) -> Result<(), SdkError> {
+        let code = normalize_currency_code(currency)
+            .ok_or_else(|| SdkError::Argument("currency must match ^[A-Z]{3}$".into()))?;
+        let units = decimal_to_ledger_units(balance, exponent, false)?;
+        let mut st = self.inner.lock().unwrap();
+        let Some(acct) = st.accounts.get_mut(username) else {
+            return Err(SdkError::Argument(format!("Unknown account {}", username)));
+        };
+        if !acct.currencies.contains_key(&code) {
+            acct.order.push(code.clone());
+        }
+        acct.currencies.insert(
+            code.clone(),
+            SubAcct {
+                currency: code,
+                exponent,
+                units,
             },
         );
         Ok(())
@@ -984,9 +1086,24 @@ impl InMemoryWallet {
         r
     }
 
-    fn ok_env(trace_id: &str, username: &str, acct: &Acct) -> Json {
-        let bal = ledger_units_to_decimal(acct.units, acct.exponent).unwrap_or_else(|_| "0.00".into());
-        wallet_ok(trace_id, username, &acct.currency, &bal, None)
+    fn ok_env(trace_id: &str, username: &str, acct: &Acct, cur: &str, include_balances: bool) -> Json {
+        let sub = acct.currencies.get(cur).unwrap();
+        let bal = ledger_units_to_decimal(sub.units, sub.exponent).unwrap_or_else(|_| "0.00".into());
+        if include_balances && acct.order.len() > 1 {
+            let items: Vec<WalletBalanceItem> = acct
+                .order
+                .iter()
+                .map(|c| {
+                    let s = acct.currencies.get(c).unwrap();
+                    WalletBalanceItem {
+                        currency: s.currency.clone(),
+                        balance: ledger_units_to_decimal(s.units, s.exponent).unwrap_or_else(|_| "0.00".into()),
+                    }
+                })
+                .collect();
+            return wallet_ok_with_balances(trace_id, username, &sub.currency, &bal, &items, None);
+        }
+        wallet_ok(trace_id, username, &sub.currency, &bal, None)
     }
 }
 
@@ -1002,7 +1119,7 @@ impl WalletHandler for InMemoryWallet {
         let Some(a) = st.accounts.get(u) else {
             return Self::err_env(tid, status_code::SC_USER_NOT_EXISTS, "User missing");
         };
-        if a.currency != cur {
+        if !a.currencies.contains_key(&cur) {
             return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency");
         }
         if a.disabled {
@@ -1011,7 +1128,7 @@ impl WalletHandler for InMemoryWallet {
         if !a.tokens.is_empty() && !a.tokens.contains(req.get("token").as_str().unwrap_or("")) {
             return Self::err_env(tid, status_code::SC_INVALID_TOKEN, "Invalid token");
         }
-        Self::ok_env(tid, u, a)
+        Self::ok_env(tid, u, a, &cur, true)
     }
 
     fn on_bet(&self, req: &Json) -> Json {
@@ -1027,24 +1144,23 @@ impl WalletHandler for InMemoryWallet {
         }
         let fp = bet_fingerprint(req);
 
-        let (exp, disabled, tok_ok, cur_ok, units_now) = match st.accounts.get(u) {
+        let (exp, disabled, tok_ok, units_now) = match st.accounts.get(u) {
             None => return Self::err_env(tid, status_code::SC_USER_NOT_EXISTS, "User missing"),
-            Some(a) => (
-                a.exponent,
-                a.disabled,
-                a.tokens.is_empty() || a.tokens.contains(req.get("token").as_str().unwrap_or("")),
-                a.currency == cur,
-                a.units,
-            ),
+            Some(a) => match a.currencies.get(&cur) {
+                None => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
+                Some(sub) => (
+                    sub.exponent,
+                    a.disabled,
+                    a.tokens.is_empty() || a.tokens.contains(req.get("token").as_str().unwrap_or("")),
+                    sub.units,
+                ),
+            },
         };
-        if !cur_ok {
-            return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency");
-        }
         if let Some(prior) = st.transactions.get(&tx_id) {
             if prior.kind != "BET" || prior.fp != fp {
                 return Self::err_env(tid, status_code::SC_TRANSACTION_DUPLICATED, "Conflict");
             }
-            return Self::ok_env(tid, u, st.accounts.get(u).unwrap());
+            return Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false);
         }
         if st.deducted_bets.contains_key(&bet_id) {
             return Self::err_env(tid, status_code::SC_TRANSACTION_DUPLICATED, "Duplicate betId");
@@ -1064,7 +1180,7 @@ impl WalletHandler for InMemoryWallet {
         if units_now < stake {
             return Self::err_env(tid, status_code::SC_INSUFFICIENT_FUNDS, "Insufficient funds");
         }
-        st.accounts.get_mut(u).unwrap().units -= stake;
+        st.accounts.get_mut(u).unwrap().currencies.get_mut(&cur).unwrap().units -= stake;
         st.transactions.insert(
             tx_id,
             TxRec {
@@ -1077,12 +1193,12 @@ impl WalletHandler for InMemoryWallet {
             bet_id,
             BetRec {
                 username: u.to_string(),
-                currency: cur,
+                currency: cur.clone(),
                 stake,
                 state: BetState::Deducted,
             },
         );
-        Self::ok_env(tid, u, st.accounts.get(u).unwrap())
+        Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false)
     }
 
     fn on_bet_result(&self, req: &Json) -> Json {
@@ -1107,14 +1223,16 @@ impl WalletHandler for InMemoryWallet {
 
         let exp = match st.accounts.get(u) {
             None => return Self::err_env(tid, status_code::SC_USER_NOT_EXISTS, "User missing"),
-            Some(a) if a.currency != cur => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
-            Some(a) => a.exponent,
+            Some(a) => match a.currencies.get(&cur) {
+                None => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
+                Some(sub) => sub.exponent,
+            },
         };
         if let Some(prior) = st.transactions.get(&tx_id) {
             if prior.kind != "SETTLE" || prior.fp != fp {
                 return Self::err_env(tid, status_code::SC_TRANSACTION_DUPLICATED, "Conflict");
             }
-            return Self::ok_env(tid, u, st.accounts.get(u).unwrap());
+            return Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false);
         }
         let (Ok(bet_units), Ok(win)) = (
             decimal_to_ledger_units(bet_amt_str, exp, false),
@@ -1133,10 +1251,10 @@ impl WalletHandler for InMemoryWallet {
                 return Self::err_env(tid, status_code::SC_TRANSACTION_DUPLICATED, "betId already finalized");
             }
         }
-        let Some(next_units) = st.accounts.get(u).unwrap().units.checked_add(win) else {
+        let Some(next_units) = st.accounts.get(u).unwrap().currencies.get(&cur).unwrap().units.checked_add(win) else {
             return Self::err_env(tid, status_code::SC_INVALID_REQUEST, "Balance overflow");
         };
-        st.accounts.get_mut(u).unwrap().units = next_units;
+        st.accounts.get_mut(u).unwrap().currencies.get_mut(&cur).unwrap().units = next_units;
         st.deducted_bets.get_mut(&bet_id).unwrap().state = BetState::Settled;
         st.transactions.insert(
             tx_id,
@@ -1146,7 +1264,7 @@ impl WalletHandler for InMemoryWallet {
                 empty: false,
             },
         );
-        Self::ok_env(tid, u, st.accounts.get(u).unwrap())
+        Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false)
     }
 
     fn on_rollback(&self, req: &Json) -> Json {
@@ -1164,8 +1282,10 @@ impl WalletHandler for InMemoryWallet {
 
         let exp = match st.accounts.get(u) {
             None => return Self::err_env(tid, status_code::SC_USER_NOT_EXISTS, "User missing"),
-            Some(a) if a.currency != cur => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
-            Some(a) => a.exponent,
+            Some(a) => match a.currencies.get(&cur) {
+                None => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
+                Some(sub) => sub.exponent,
+            },
         };
         if let Some(prior) = st.transactions.get(&tx_id) {
             if prior.kind != "ROLLBACK" || prior.fp != fp {
@@ -1174,7 +1294,7 @@ impl WalletHandler for InMemoryWallet {
             if prior.empty {
                 return Self::err_env(tid, status_code::SC_TRANSACTION_NOT_EXISTS, "Never deducted");
             }
-            return Self::ok_env(tid, u, st.accounts.get(u).unwrap());
+            return Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false);
         }
         let Ok(refund) = decimal_to_ledger_units(amt_str, exp, false) else {
             return Self::err_env(tid, status_code::SC_INVALID_REQUEST, "Bad amount");
@@ -1201,10 +1321,10 @@ impl WalletHandler for InMemoryWallet {
                 return Self::err_env(tid, status_code::SC_TRANSACTION_DUPLICATED, "betId already finalized");
             }
         }
-        let Some(next_units) = st.accounts.get(u).unwrap().units.checked_add(refund) else {
+        let Some(next_units) = st.accounts.get(u).unwrap().currencies.get(&cur).unwrap().units.checked_add(refund) else {
             return Self::err_env(tid, status_code::SC_INVALID_REQUEST, "Balance overflow");
         };
-        st.accounts.get_mut(u).unwrap().units = next_units;
+        st.accounts.get_mut(u).unwrap().currencies.get_mut(&cur).unwrap().units = next_units;
         st.deducted_bets.get_mut(&bet_id).unwrap().state = BetState::RolledBack;
         st.transactions.insert(
             tx_id,
@@ -1214,7 +1334,7 @@ impl WalletHandler for InMemoryWallet {
                 empty: false,
             },
         );
-        Self::ok_env(tid, u, st.accounts.get(u).unwrap())
+        Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false)
     }
 
     fn on_adjustment(&self, req: &Json) -> Json {
@@ -1241,14 +1361,16 @@ impl WalletHandler for InMemoryWallet {
 
         let exp = match st.accounts.get(u) {
             None => return Self::err_env(tid, status_code::SC_USER_NOT_EXISTS, "User missing"),
-            Some(a) if a.currency != cur => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
-            Some(a) => a.exponent,
+            Some(a) => match a.currencies.get(&cur) {
+                None => return Self::err_env(tid, status_code::SC_WRONG_CURRENCY, "Wrong currency"),
+                Some(sub) => sub.exponent,
+            },
         };
         if let Some(prior) = st.transactions.get(&tx_id) {
             if prior.kind != "ADJUSTMENT" || prior.fp != fp {
                 return Self::err_env(tid, status_code::SC_TRANSACTION_DUPLICATED, "Conflict");
             }
-            return Self::ok_env(tid, u, st.accounts.get(u).unwrap());
+            return Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false);
         }
         let Ok(adj_units) = decimal_to_ledger_units(amt_str, exp, false) else {
             return Self::err_env(tid, status_code::SC_INVALID_REQUEST, "Bad amount");
@@ -1262,17 +1384,17 @@ impl WalletHandler for InMemoryWallet {
         if orig.username != u || orig.currency != cur {
             return Self::err_env(tid, status_code::SC_INVALID_REQUEST, "Adjustment mismatch");
         }
-        let acct = st.accounts.get_mut(u).unwrap();
+        let sub = st.accounts.get_mut(u).unwrap().currencies.get_mut(&cur).unwrap();
         if dir == "DEBIT" {
-            if acct.units < adj_units {
+            if sub.units < adj_units {
                 return Self::err_env(tid, status_code::SC_INSUFFICIENT_FUNDS, "Insufficient funds");
             }
-            acct.units -= adj_units;
+            sub.units -= adj_units;
         } else {
-            let Some(next_units) = acct.units.checked_add(adj_units) else {
+            let Some(next_units) = sub.units.checked_add(adj_units) else {
                 return Self::err_env(tid, status_code::SC_INVALID_REQUEST, "Balance overflow");
             };
-            acct.units = next_units;
+            sub.units = next_units;
         }
         st.transactions.insert(
             tx_id,
@@ -1282,7 +1404,7 @@ impl WalletHandler for InMemoryWallet {
                 empty: false,
             },
         );
-        Self::ok_env(tid, u, st.accounts.get(u).unwrap())
+        Self::ok_env(tid, u, st.accounts.get(u).unwrap(), &cur, false)
     }
 }
 
@@ -2724,5 +2846,112 @@ mod tests {
         let mut stl2_retry = stl2.clone();
         stl2_retry.set("traceId", Json::Str("tr_stl_v16_2_retry".into()));
         assert_eq!(dispatch_with_ts("/wallet/bet_result", &stl2_retry, "1764200005000").get("data").get("balance").as_str(), Some("1020.00"));
+    }
+
+    #[test]
+    fn test_v170_multi_currency_wallet_balances_and_shared_token() {
+        let legacy = wallet_ok("t_rs_v17_legacy", "p_mc", "USD", "1000.00", Some(1763612000000));
+        assert!(legacy.get("data").get("balances").is_null());
+
+        let multi = wallet_ok_with_balances(
+            "t_rs_v17_multi",
+            "p_mc",
+            "USD",
+            "1000.00",
+            &[
+                WalletBalanceItem { currency: " usd ".into(), balance: "1000.00".into() },
+                WalletBalanceItem { currency: "cny".into(), balance: "7200.00".into() },
+                WalletBalanceItem { currency: "JPY".into(), balance: "150000".into() },
+            ],
+            Some(1763612000000),
+        );
+        let arr = multi.get("data").get("balances").as_array().expect("balances array");
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0].get("currency").as_str(), Some("USD"));
+        assert_eq!(arr[1].get("currency").as_str(), Some("CNY"));
+        assert_eq!(arr[2].get("balance").as_str(), Some("150000"));
+
+        let over64: Vec<WalletBalanceItem> = (0..65)
+            .map(|i| WalletBalanceItem {
+                currency: format!("{}{}A", (b'A' + (i / 26) as u8) as char, (b'A' + (i % 26) as u8) as char),
+                balance: "1.00".into(),
+            })
+            .collect();
+        assert!(std::panic::catch_unwind(|| wallet_ok_with_balances("t", "u", "USD", "1.00", &[WalletBalanceItem { currency: "US".into(), balance: "1.00".into() }], Some(1))).is_err());
+        assert!(std::panic::catch_unwind(|| wallet_ok_with_balances("t", "u", "USD", "1.00", &[WalletBalanceItem { currency: "USD".into(), balance: "-1.00".into() }], Some(1))).is_err());
+        assert!(std::panic::catch_unwind(|| wallet_ok_with_balances("t", "u", "USD", "1.00", &[WalletBalanceItem { currency: "USD".into(), balance: "1.00".into() }, WalletBalanceItem { currency: "usd".into(), balance: "2.00".into() }], Some(1))).is_err());
+        assert!(std::panic::catch_unwind(|| wallet_ok_with_balances("t", "u", "USD", "1.00", &over64, Some(1))).is_err());
+
+        let api_key = "ak_v170_rs_multicurrency_0001";
+        let secret = "dGVzdF9zZWNyZXRfNDBfY2hhcnNfYmFzZTY0dXJsX2s";
+        let tok = "b2bt_v17_rs_multicurrency_0123456789abcdef0123456";
+        let wallet = InMemoryWallet::new();
+        wallet.add_account("p_mc", "USD", "1000.00", 2, &[tok]).unwrap();
+        wallet.add_currency("p_mc", "CNY", "7200.00", 2).unwrap();
+        wallet.add_currency("p_mc", "JPY", "50000", 0).unwrap();
+        let disp = WebhookDispatcher::from_credentials(api_key, secret, &wallet).unwrap();
+
+        let call_wh = |route: &str, payload: &Json| -> Json {
+            let raw = payload.dump();
+            let sig = sign_body(raw.as_bytes(), secret).unwrap();
+            disp.handle(route, api_key, &sig, raw.as_bytes())
+        };
+
+        let mut bal_req = Json::object();
+        bal_req.set("traceId", Json::Str("t_rs_mc_1".into()));
+        bal_req.set("username", Json::Str("p_mc".into()));
+        bal_req.set("currency", Json::Str("USD".into()));
+        bal_req.set("token", Json::Str(tok.into()));
+        let bal_res = call_wh("/wallet/balance", &bal_req);
+        assert_eq!(bal_res.get("status").as_str(), Some(status_code::SC_OK));
+        let mc_arr = bal_res.get("data").get("balances").as_array().unwrap();
+        assert_eq!(mc_arr.len(), 3);
+        assert_eq!(mc_arr[2].get("balance").as_str(), Some("50000"));
+
+        let mut eur_req = bal_req.clone();
+        eur_req.set("currency", Json::Str("EUR".into()));
+        assert_eq!(call_wh("/wallet/balance", &eur_req).get("status").as_str(), Some(status_code::SC_WRONG_CURRENCY));
+
+        let mut bet_req = Json::object();
+        bet_req.set("traceId", Json::Str("t_rs_mc_bet".into()));
+        bet_req.set("transactionId", Json::Str("bet_rs_mc_1".into()));
+        bet_req.set("betId", Json::Str("tkt_rs_mc_1".into()));
+        bet_req.set("externalTransactionId", Json::Str("tkt_rs_mc_1".into()));
+        bet_req.set("roundId", Json::Str("rnd_rs_mc_1".into()));
+        bet_req.set("username", Json::Str("p_mc".into()));
+        bet_req.set("currency", Json::Str("JPY".into()));
+        bet_req.set("gameCode", Json::Str("BACCARAT:T-A2".into()));
+        bet_req.set("token", Json::Str(tok.into()));
+        bet_req.set("amount", Json::Str("1000".into()));
+        let bet_res = call_wh("/wallet/bet", &bet_req);
+        assert_eq!(bet_res.get("status").as_str(), Some(status_code::SC_OK));
+        assert_eq!(bet_res.get("data").get("balance").as_str(), Some("49000"));
+        assert!(bet_res.get("data").get("balances").is_null());
+
+        let mut stl_req = Json::object();
+        stl_req.set("traceId", Json::Str("t_rs_mc_stl".into()));
+        stl_req.set("transactionId", Json::Str("stl_rs_mc_1".into()));
+        stl_req.set("betId", Json::Str("tkt_rs_mc_1".into()));
+        stl_req.set("externalTransactionId", Json::Str("tkt_rs_mc_1".into()));
+        stl_req.set("roundId", Json::Str("rnd_rs_mc_1".into()));
+        stl_req.set("username", Json::Str("p_mc".into()));
+        stl_req.set("currency", Json::Str("JPY".into()));
+        stl_req.set("gameCode", Json::Str("BACCARAT:T-A2".into()));
+        stl_req.set("betAmount", Json::Str("1000".into()));
+        stl_req.set("winAmount", Json::Str("2000".into()));
+        stl_req.set("effectiveTurnover", Json::Str("1000".into()));
+        stl_req.set("winLoss", Json::Str("1000".into()));
+        stl_req.set("jackpotAmount", Json::Str("0".into()));
+        stl_req.set("resultType", Json::Str("WIN".into()));
+        stl_req.set("isFreespin", Json::Int(0));
+        stl_req.set("isEndRound", Json::Int(1));
+        stl_req.set("betTime", Json::Int(1764200000100));
+        let stl_res = call_wh("/wallet/bet_result", &stl_req);
+        assert_eq!(stl_res.get("status").as_str(), Some(status_code::SC_OK));
+        assert_eq!(stl_res.get("data").get("balance").as_str(), Some("51000"));
+
+        let bal_after = call_wh("/wallet/balance", &bal_req);
+        let after_arr = bal_after.get("data").get("balances").as_array().unwrap();
+        assert_eq!(after_arr[2].get("balance").as_str(), Some("51000"));
     }
 }

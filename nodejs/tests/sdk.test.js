@@ -1025,3 +1025,145 @@ test('v1.6.0: notifyPlayerBalance, getGameCcu, paginated getWalletTransactionSta
     webhookSrv.close();
   }
 });
+
+test('v1.7.0 multi-currency wallet/balance data.balances[] & shared-token InMemoryWallet', async () => {
+  const apiKey = 'ak_v170_multicurrency_test_0001';
+  const secret = 'dGVzdF9zZWNyZXRfNDBfY2hhcnNfYmFzZTY0dXJsX2s';
+  const token = 'b2bt_v17_multicurrency_token_0123456789abcdef012345';
+
+  // 1. walletOk with optional balances[] (backward-compatible omission & normalization)
+  const legacy = walletOk('t_v17_legacy', 'p_mc', 'USD', '1000.00', 1763612000000);
+  assert.equal(Object.prototype.hasOwnProperty.call(legacy.data, 'balances'), false);
+
+  const emptyArr = walletOk('t_v17_empty', 'p_mc', 'USD', '1000.00', 1763612000000, []);
+  assert.equal(Object.prototype.hasOwnProperty.call(emptyArr.data, 'balances'), false);
+
+  const multi = walletOk('t_v17_multi', 'p_mc', 'USD', '1000.00', 1763612000000, [
+    { currency: ' usd ', balance: '1000.00' },
+    { currency: 'cny', balance: '7200.00' },
+    { currency: 'JPY', balance: '150000' },
+  ]);
+  assert.deepEqual(multi.data.balances, [
+    { currency: 'USD', balance: '1000.00' },
+    { currency: 'CNY', balance: '7200.00' },
+    { currency: 'JPY', balance: '150000' },
+  ]);
+
+  // Validation guards: invalid currency, duplicate currency, negative balance, >64 entries
+  const over64 = Array.from({ length: 65 }, (_, i) => ({
+    currency: `${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}A`,
+    balance: '1.00',
+  }));
+  for (const badBalances of [
+    'not-array',
+    [{ currency: 'US', balance: '10.00' }],
+    [{ currency: 'USDT', balance: '10.00' }],
+    [{ currency: 'USD', balance: '-1.00' }],
+    [{ currency: 'USD', balance: '10.00' }, { currency: 'usd', balance: '20.00' }],
+    over64,
+  ]) {
+    assert.throws(
+      () => walletOk('t_v17_bad', 'p_mc', 'USD', '100.00', 1763612000000, badBalances),
+      (err) => err instanceof BaccaratSdkError && err.code === 'INVALID_ARGUMENT',
+    );
+  }
+
+  // 2. InMemoryWallet multi-currency session sharing one b2bt_ token
+  const wallet = new InMemoryWallet({
+    p_mc: {
+      currency: 'USD',
+      balance: '1000.00',
+      exponent: 2,
+      tokens: [token],
+      extraBalances: [{ currency: 'CNY', balance: '7200.00', exponent: 2 }],
+    },
+  });
+  wallet.addCurrency('p_mc', 'JPY', '50000', 0);
+
+  const dispatcher = new WebhookDispatcher({ apiKey, hmacSecret: secret }, wallet);
+  const callWh = async (route, payload) => {
+    const raw = Buffer.from(JSON.stringify(payload), 'utf8');
+    const out = await dispatcher.handle(route, apiKey, signBody(raw, secret), raw);
+    assert.equal(out.statusCode, 200);
+    return out.body;
+  };
+
+  const balUsd = await callWh('/wallet/balance', {
+    traceId: 't_mc_bal_usd',
+    username: 'p_mc',
+    currency: 'USD',
+    token,
+  });
+  assert.equal(balUsd.status, StatusCode.SC_OK);
+  assert.equal(balUsd.data.balance, '1000.00');
+  assert.deepEqual(balUsd.data.balances, [
+    { currency: 'USD', balance: '1000.00' },
+    { currency: 'CNY', balance: '7200.00' },
+    { currency: 'JPY', balance: '50000' },
+  ]);
+
+  // Unknown currency still rejected with SC_WRONG_CURRENCY
+  const balEur = await callWh('/wallet/balance', {
+    traceId: 't_mc_bal_eur',
+    username: 'p_mc',
+    currency: 'EUR',
+    token,
+  });
+  assert.equal(balEur.status, StatusCode.SC_WRONG_CURRENCY);
+
+  // Switch in-game to JPY using the SAME b2bt_ token -> bet + settle
+  const betJpy = await callWh('/wallet/bet', {
+    traceId: 't_mc_bet_jpy',
+    transactionId: 'bet_mc_jpy_1',
+    betId: 'tkt_mc_jpy_1',
+    externalTransactionId: 'tkt_mc_jpy_1',
+    roundId: 'rnd_mc_1',
+    username: 'p_mc',
+    currency: 'JPY',
+    gameCode: 'BACCARAT:T-A2',
+    amount: '1000',
+    token,
+  });
+  assert.equal(betJpy.status, StatusCode.SC_OK);
+  assert.equal(betJpy.data.currency, 'JPY');
+  assert.equal(betJpy.data.balance, '49000');
+  assert.equal(Object.prototype.hasOwnProperty.call(betJpy.data, 'balances'), false);
+
+  const stlJpy = await callWh('/wallet/bet_result', {
+    traceId: 't_mc_stl_jpy',
+    transactionId: 'stl_mc_jpy_1',
+    betId: 'tkt_mc_jpy_1',
+    externalTransactionId: 'tkt_mc_jpy_1',
+    roundId: 'rnd_mc_1',
+    username: 'p_mc',
+    currency: 'JPY',
+    gameCode: 'BACCARAT:T-A2',
+    betAmount: '1000',
+    winAmount: '2000',
+    effectiveTurnover: '1000',
+    winLoss: '1000',
+    jackpotAmount: '0',
+    resultType: 'WIN',
+    isFreespin: 0,
+    isEndRound: 1,
+    betTime: 1763612001000,
+  });
+  assert.equal(stlJpy.status, StatusCode.SC_OK);
+  assert.equal(stlJpy.data.balance, '51000');
+
+  // Re-probe /wallet/balance shows updated JPY while USD & CNY remained untouched
+  const balAfter = await callWh('/wallet/balance', {
+    traceId: 't_mc_bal_after',
+    username: 'p_mc',
+    currency: 'CNY',
+    token,
+  });
+  assert.equal(balAfter.status, StatusCode.SC_OK);
+  assert.equal(balAfter.data.currency, 'CNY');
+  assert.equal(balAfter.data.balance, '7200.00');
+  assert.deepEqual(balAfter.data.balances, [
+    { currency: 'USD', balance: '1000.00' },
+    { currency: 'CNY', balance: '7200.00' },
+    { currency: 'JPY', balance: '51000' },
+  ]);
+});

@@ -4,6 +4,7 @@ export const MAX_DETAIL_WINDOW_MS: number;
 export const MAX_EPOCH_MS: number;
 export const MAX_PAGE_SIZE: number;
 export const MAX_WEBHOOK_BODY_BYTES: number;
+export const MAX_WALLET_BALANCES: number;
 
 export const Environment: Readonly<{
   SANDBOX: 'SANDBOX';
@@ -284,6 +285,11 @@ export class Client {
   }>;
 }
 
+export interface WalletBalanceItem {
+  currency: string;
+  balance: string;
+}
+
 export type WalletOkResponse = {
   traceId: string;
   status: 'SC_OK';
@@ -292,6 +298,7 @@ export type WalletOkResponse = {
     currency: string;
     balance: string;
     timestamp: number;
+    balances?: WalletBalanceItem[];
   };
 };
 
@@ -309,6 +316,7 @@ export function walletOk(
   currency: string,
   balance: string,
   timestamp?: number,
+  balances?: ReadonlyArray<WalletBalanceItem> | null,
 ): WalletOkResponse;
 
 export function walletError(
@@ -325,8 +333,22 @@ export interface WalletHandler {
   onAdjustment?(req: Record<string, unknown>): Promise<WalletResponse> | WalletResponse;
 }
 
+export interface InMemoryAccountBalanceInit {
+  currency: string;
+  balance: string;
+  exponent?: number;
+}
+
 export class InMemoryWallet implements WalletHandler {
-  constructor(initialAccounts?: Record<string, { currency: string; balance: string; exponent?: number; tokens?: string[]; disabled?: boolean }>);
+  constructor(initialAccounts?: Record<string, {
+    currency: string;
+    balance: string;
+    exponent?: number;
+    tokens?: string[];
+    disabled?: boolean;
+    extraBalances?: ReadonlyArray<InMemoryAccountBalanceInit>;
+  }>);
+  addCurrency(username: string, currency: string, balance: string, exponent?: number): void;
   registerToken(username: string, token: string): void;
   setDisabled(username: string, disabled: boolean): void;
   onBalance(req: Record<string, unknown>): Promise<WalletResponse>;

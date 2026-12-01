@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Package baccarat provides a zero-dependency Go SDK for the Baccarat Live Platform
-// B2B Operator Seamless Wallet API (v1.6.0).
+// B2B Operator Seamless Wallet API (v1.7.0).
 package baccarat
 
 import (
@@ -1157,11 +1157,20 @@ func (c *Client) GetWalletTransactionStatus(ctx context.Context, req WalletTrans
 
 // ── 5. Seamless Wallet Webhook Dispatcher & Thread-Safe InMemoryWallet ──────
 
+// MaxWalletBalances is the maximum number of items allowed in WalletResponseData.Balances (v1.7.0).
+const MaxWalletBalances = 64
+
+type WalletBalanceItem struct {
+	Currency string `json:"currency"`
+	Balance  string `json:"balance"`
+}
+
 type WalletResponseData struct {
-	Username  string `json:"username,omitempty"`
-	Currency  string `json:"currency,omitempty"`
-	Balance   string `json:"balance"`
-	Timestamp int64  `json:"timestamp"`
+	Username  string              `json:"username,omitempty"`
+	Currency  string              `json:"currency,omitempty"`
+	Balance   string              `json:"balance"`
+	Balances  []WalletBalanceItem `json:"balances,omitempty"`
+	Timestamp int64               `json:"timestamp"`
 }
 
 type WalletResponse struct {
@@ -1169,6 +1178,19 @@ type WalletResponse struct {
 	Status  string              `json:"status"`
 	Message string              `json:"message,omitempty"`
 	Data    *WalletResponseData `json:"data,omitempty"`
+}
+
+func normalizeCurrencyCode(raw string) (string, bool) {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if len(s) != 3 {
+		return "", false
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return "", false
+		}
+	}
+	return s, true
 }
 
 func isValidNonNegativeDecimal(s string) bool {
@@ -1197,8 +1219,37 @@ func isValidNonNegativeDecimal(s string) bool {
 // so WebhookDispatcher's recover() converts programming bugs into retryable SC_OPERATOR_TIMEOUT
 // instead of emitting an invalid SC_OK that would park settlement in HELD.
 func WalletOK(traceID, username, currency, balance string, timestamp int64) WalletResponse {
+	return WalletOKWithBalances(traceID, username, currency, balance, nil, timestamp)
+}
+
+// WalletOKWithBalances builds a v1.7.0 SC_OK wallet response envelope with optional multi-currency data.balances[].
+// When balances is nil or empty, data.balances is omitted for full v1.6.0 wire compatibility.
+// Panics on invalid balance, non-3-letter currency code, duplicate currency, or >64 items.
+func WalletOKWithBalances(traceID, username, currency, balance string, balances []WalletBalanceItem, timestamp int64) WalletResponse {
 	if !isValidNonNegativeDecimal(balance) {
 		panic("baccarat: WalletOK balance must be a non-empty non-negative decimal string matching ^\\d+(?:\\.\\d+)?$")
+	}
+	if len(balances) > MaxWalletBalances {
+		panic("baccarat: WalletOKWithBalances balances exceeds max 64 items")
+	}
+	var normalized []WalletBalanceItem
+	if len(balances) > 0 {
+		seen := make(map[string]bool, len(balances))
+		normalized = make([]WalletBalanceItem, 0, len(balances))
+		for _, item := range balances {
+			code, ok := normalizeCurrencyCode(item.Currency)
+			if !ok {
+				panic("baccarat: WalletOKWithBalances currency must match ^[A-Z]{3}$")
+			}
+			if seen[code] {
+				panic("baccarat: WalletOKWithBalances duplicate currency: " + code)
+			}
+			if !isValidNonNegativeDecimal(item.Balance) {
+				panic("baccarat: WalletOKWithBalances item balance must be a non-empty non-negative decimal string")
+			}
+			seen[code] = true
+			normalized = append(normalized, WalletBalanceItem{Currency: code, Balance: item.Balance})
+		}
 	}
 	ts := timestamp
 	if ts <= 0 {
@@ -1211,6 +1262,7 @@ func WalletOK(traceID, username, currency, balance string, timestamp int64) Wall
 			Username:  username,
 			Currency:  currency,
 			Balance:   balance,
+			Balances:  normalized,
 			Timestamp: ts,
 		},
 	}
@@ -1244,22 +1296,34 @@ type WalletHandler interface {
 	OnRollback(ctx context.Context, req WalletRollbackRequest) WalletResponse
 }
 
+type AccountBalanceInit struct {
+	Currency string
+	Balance  string
+	Exponent int
+}
+
 type AccountInit struct {
 	Currency string
 	Balance  string
 	// Exponent is the currency display decimal precision (e.g. 2 for USD/CNY, 0 for JPY/KRW).
 	// NOTE: Go's zero value is 0; for 2-decimal currencies such as USD you MUST explicitly set Exponent: 2.
-	Exponent int
-	Tokens   []string
-	Disabled bool
+	Exponent      int
+	Tokens        []string
+	Disabled      bool
+	ExtraBalances []AccountBalanceInit
 }
 
-type walletAcct struct {
+type currencySubAcct struct {
 	currency string
 	exponent int
 	units    *big.Int
-	tokens   map[string]bool
-	disabled bool
+}
+
+type walletAcct struct {
+	order      []string
+	currencies map[string]*currencySubAcct
+	tokens     map[string]bool
+	disabled   bool
 }
 
 type txRecord struct {
@@ -1298,6 +1362,10 @@ func NewInMemoryWallet(initial map[string]AccountInit) (*InMemoryWallet, error) 
 		deductedBets: make(map[string]*betRecord),
 	}
 	for u, info := range initial {
+		primaryCur, ok := normalizeCurrencyCode(info.Currency)
+		if !ok {
+			return nil, fmt.Errorf("invalid currency code: %q", info.Currency)
+		}
 		uVal, err := DecimalToLedgerUnits(info.Balance, info.Exponent, false)
 		if err != nil {
 			return nil, err
@@ -1306,15 +1374,65 @@ func NewInMemoryWallet(initial map[string]AccountInit) (*InMemoryWallet, error) 
 		for _, t := range info.Tokens {
 			toks[t] = true
 		}
-		w.accounts[u] = &walletAcct{
-			currency: strings.ToUpper(strings.TrimSpace(info.Currency)),
-			exponent: info.Exponent,
-			units:    uVal,
+		acct := &walletAcct{
+			order: []string{primaryCur},
+			currencies: map[string]*currencySubAcct{
+				primaryCur: {
+					currency: primaryCur,
+					exponent: info.Exponent,
+					units:    uVal,
+				},
+			},
 			tokens:   toks,
 			disabled: info.Disabled,
 		}
+		for _, extra := range info.ExtraBalances {
+			ecur, ok := normalizeCurrencyCode(extra.Currency)
+			if !ok {
+				return nil, fmt.Errorf("invalid extra currency code: %q", extra.Currency)
+			}
+			eval, err := DecimalToLedgerUnits(extra.Balance, extra.Exponent, false)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := acct.currencies[ecur]; !exists {
+				acct.order = append(acct.order, ecur)
+			}
+			acct.currencies[ecur] = &currencySubAcct{
+				currency: ecur,
+				exponent: extra.Exponent,
+				units:    eval,
+			}
+		}
+		w.accounts[u] = acct
 	}
 	return w, nil
+}
+
+func (w *InMemoryWallet) AddCurrency(username, currency, balance string, exponent int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a, ok := w.accounts[username]
+	if !ok {
+		return fmt.Errorf("unknown account %q", username)
+	}
+	code, ok := normalizeCurrencyCode(currency)
+	if !ok {
+		return fmt.Errorf("invalid currency code: %q", currency)
+	}
+	units, err := DecimalToLedgerUnits(balance, exponent, false)
+	if err != nil {
+		return err
+	}
+	if _, exists := a.currencies[code]; !exists {
+		a.order = append(a.order, code)
+	}
+	a.currencies[code] = &currencySubAcct{
+		currency: code,
+		exponent: exponent,
+		units:    units,
+	}
+	return nil
 }
 
 func (w *InMemoryWallet) SetDisabled(username string, disabled bool) {
@@ -1325,9 +1443,18 @@ func (w *InMemoryWallet) SetDisabled(username string, disabled bool) {
 	}
 }
 
-func (w *InMemoryWallet) okResp(traceID, username string, a *walletAcct) WalletResponse {
-	bal, _ := LedgerUnitsToDecimal(a.units, a.exponent)
-	return WalletOK(traceID, username, a.currency, bal, 0)
+func (w *InMemoryWallet) okResp(traceID, username string, a *walletAcct, sub *currencySubAcct, includeBalances bool) WalletResponse {
+	bal, _ := LedgerUnitsToDecimal(sub.units, sub.exponent)
+	if includeBalances && len(a.order) > 1 {
+		items := make([]WalletBalanceItem, 0, len(a.order))
+		for _, code := range a.order {
+			c := a.currencies[code]
+			cb, _ := LedgerUnitsToDecimal(c.units, c.exponent)
+			items = append(items, WalletBalanceItem{Currency: c.currency, Balance: cb})
+		}
+		return WalletOKWithBalances(traceID, username, sub.currency, bal, items, 0)
+	}
+	return WalletOK(traceID, username, sub.currency, bal, 0)
 }
 
 func (w *InMemoryWallet) OnBalance(_ context.Context, req WalletBalanceRequest) WalletResponse {
@@ -1342,7 +1469,8 @@ func (w *InMemoryWallet) OnBalance(_ context.Context, req WalletBalanceRequest) 
 	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_USER_NOT_EXISTS, Message: "user not exists"}
 	}
-	if a.currency != currency {
+	sub, ok := a.currencies[currency]
+	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_WRONG_CURRENCY, Message: "wrong currency"}
 	}
 	if a.disabled {
@@ -1351,7 +1479,7 @@ func (w *InMemoryWallet) OnBalance(_ context.Context, req WalletBalanceRequest) 
 	if len(a.tokens) > 0 && !a.tokens[req.Token] {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_TOKEN, Message: "invalid token"}
 	}
-	return w.okResp(req.TraceID, username, a)
+	return w.okResp(req.TraceID, username, a, sub, true)
 }
 
 func (w *InMemoryWallet) OnBet(_ context.Context, req WalletBetRequest) WalletResponse {
@@ -1368,7 +1496,8 @@ func (w *InMemoryWallet) OnBet(_ context.Context, req WalletBetRequest) WalletRe
 	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_USER_NOT_EXISTS}
 	}
-	if a.currency != currency {
+	sub, ok := a.currencies[currency]
+	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_WRONG_CURRENCY}
 	}
 	fp := BetFingerprint(req)
@@ -1376,7 +1505,7 @@ func (w *InMemoryWallet) OnBet(_ context.Context, req WalletBetRequest) WalletRe
 		if prior.kind != "BET" || prior.fp != fp {
 			return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_DUPLICATED, Message: "conflicting bet"}
 		}
-		return w.okResp(req.TraceID, username, a)
+		return w.okResp(req.TraceID, username, a, sub, false)
 	}
 	if _, dupBet := w.deductedBets[betID]; dupBet {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_DUPLICATED, Message: "duplicate betId"}
@@ -1387,23 +1516,23 @@ func (w *InMemoryWallet) OnBet(_ context.Context, req WalletBetRequest) WalletRe
 	if len(a.tokens) > 0 && !a.tokens[req.Token] {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_TOKEN}
 	}
-	stake, err := DecimalToLedgerUnits(req.Amount, a.exponent, false)
+	stake, err := DecimalToLedgerUnits(req.Amount, sub.exponent, false)
 	if err != nil || stake.Sign() <= 0 {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_REQUEST, Message: "invalid bet amount"}
 	}
-	if a.units.Cmp(stake) < 0 {
+	if sub.units.Cmp(stake) < 0 {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INSUFFICIENT_FUNDS, Message: "insufficient funds"}
 	}
-	a.units.Sub(a.units, stake)
+	sub.units.Sub(sub.units, stake)
 	w.transactions[txID] = txRecord{kind: "BET", fp: fp}
 	w.deductedBets[betID] = &betRecord{
 		txID:     txID,
 		username: username,
-		currency: a.currency,
+		currency: sub.currency,
 		stake:    new(big.Int).Set(stake),
 		state:    betStateDeducted,
 	}
-	return w.okResp(req.TraceID, username, a)
+	return w.okResp(req.TraceID, username, a, sub, false)
 }
 
 func (w *InMemoryWallet) OnBetResult(_ context.Context, req WalletBetResultRequest) WalletResponse {
@@ -1420,7 +1549,8 @@ func (w *InMemoryWallet) OnBetResult(_ context.Context, req WalletBetResultReque
 	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_USER_NOT_EXISTS}
 	}
-	if a.currency != currency {
+	sub, ok := a.currencies[currency]
+	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_WRONG_CURRENCY}
 	}
 	fp := BetResultFingerprint(req)
@@ -1428,24 +1558,24 @@ func (w *InMemoryWallet) OnBetResult(_ context.Context, req WalletBetResultReque
 		if prior.kind != "SETTLE" || prior.fp != fp {
 			return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_DUPLICATED, Message: "conflicting bet_result"}
 		}
-		return w.okResp(req.TraceID, username, a)
+		return w.okResp(req.TraceID, username, a, sub, false)
 	}
 	orig, existed := w.deductedBets[betID]
 	if !existed {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_NOT_EXISTS}
 	}
-	betAmt, errBet := DecimalToLedgerUnits(req.BetAmount, a.exponent, false)
-	winAmt, errWin := DecimalToLedgerUnits(req.WinAmount, a.exponent, false)
-	if errBet != nil || errWin != nil || orig.username != username || orig.currency != a.currency || orig.stake.Cmp(betAmt) != 0 {
+	betAmt, errBet := DecimalToLedgerUnits(req.BetAmount, sub.exponent, false)
+	winAmt, errWin := DecimalToLedgerUnits(req.WinAmount, sub.exponent, false)
+	if errBet != nil || errWin != nil || orig.username != username || orig.currency != sub.currency || orig.stake.Cmp(betAmt) != 0 {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_REQUEST, Message: "bet_result mismatch"}
 	}
 	if orig.state != betStateDeducted {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_DUPLICATED, Message: "betId already finalized"}
 	}
-	a.units.Add(a.units, winAmt)
+	sub.units.Add(sub.units, winAmt)
 	orig.state = betStateSettled
 	w.transactions[txID] = txRecord{kind: "SETTLE", fp: fp}
-	return w.okResp(req.TraceID, username, a)
+	return w.okResp(req.TraceID, username, a, sub, false)
 }
 
 func (w *InMemoryWallet) OnRollback(_ context.Context, req WalletRollbackRequest) WalletResponse {
@@ -1462,7 +1592,8 @@ func (w *InMemoryWallet) OnRollback(_ context.Context, req WalletRollbackRequest
 	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_USER_NOT_EXISTS}
 	}
-	if a.currency != currency {
+	sub, ok := a.currencies[currency]
+	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_WRONG_CURRENCY}
 	}
 	fp := RollbackFingerprint(req)
@@ -1473,9 +1604,9 @@ func (w *InMemoryWallet) OnRollback(_ context.Context, req WalletRollbackRequest
 		if prior.empty {
 			return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_NOT_EXISTS, Message: "never deducted"}
 		}
-		return w.okResp(req.TraceID, username, a)
+		return w.okResp(req.TraceID, username, a, sub, false)
 	}
-	refund, err := DecimalToLedgerUnits(req.Amount, a.exponent, false)
+	refund, err := DecimalToLedgerUnits(req.Amount, sub.exponent, false)
 	if err != nil || refund.Sign() <= 0 {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_REQUEST, Message: "invalid rollback amount"}
 	}
@@ -1484,16 +1615,16 @@ func (w *InMemoryWallet) OnRollback(_ context.Context, req WalletRollbackRequest
 		w.transactions[txID] = txRecord{kind: "ROLLBACK", fp: fp, empty: true}
 		return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_NOT_EXISTS, Message: "never deducted"}
 	}
-	if orig.username != username || orig.currency != a.currency || orig.stake.Cmp(refund) != 0 {
+	if orig.username != username || orig.currency != sub.currency || orig.stake.Cmp(refund) != 0 {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_REQUEST, Message: "rollback mismatch"}
 	}
 	if orig.state != betStateDeducted {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_DUPLICATED, Message: "betId already finalized"}
 	}
-	a.units.Add(a.units, refund)
+	sub.units.Add(sub.units, refund)
 	orig.state = betStateRolledBack
 	w.transactions[txID] = txRecord{kind: "ROLLBACK", fp: fp}
-	return w.okResp(req.TraceID, username, a)
+	return w.okResp(req.TraceID, username, a, sub, false)
 }
 
 func (w *InMemoryWallet) OnAdjustment(_ context.Context, req WalletAdjustmentRequest) WalletResponse {
@@ -1512,7 +1643,8 @@ func (w *InMemoryWallet) OnAdjustment(_ context.Context, req WalletAdjustmentReq
 	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_USER_NOT_EXISTS}
 	}
-	if a.currency != currency {
+	sub, ok := a.currencies[currency]
+	if !ok {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_WRONG_CURRENCY}
 	}
 	fp := AdjustmentFingerprint(req)
@@ -1520,29 +1652,29 @@ func (w *InMemoryWallet) OnAdjustment(_ context.Context, req WalletAdjustmentReq
 		if prior.kind != "ADJUSTMENT" || prior.fp != fp {
 			return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_DUPLICATED, Message: "conflicting adjustment"}
 		}
-		return w.okResp(req.TraceID, username, a)
+		return w.okResp(req.TraceID, username, a, sub, false)
 	}
 	orig, existed := w.deductedBets[betID]
 	if !existed {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_TRANSACTION_NOT_EXISTS}
 	}
-	if orig.username != username || orig.currency != a.currency {
+	if orig.username != username || orig.currency != sub.currency {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_REQUEST, Message: "adjustment mismatch"}
 	}
-	adjUnits, err := DecimalToLedgerUnits(req.Amount, a.exponent, false)
+	adjUnits, err := DecimalToLedgerUnits(req.Amount, sub.exponent, false)
 	if err != nil || adjUnits.Sign() <= 0 {
 		return WalletResponse{TraceID: req.TraceID, Status: SC_INVALID_REQUEST, Message: "invalid adjustment amount"}
 	}
 	if direction == "DEBIT" {
-		if a.units.Cmp(adjUnits) < 0 {
+		if sub.units.Cmp(adjUnits) < 0 {
 			return WalletResponse{TraceID: req.TraceID, Status: SC_INSUFFICIENT_FUNDS, Message: "insufficient funds"}
 		}
-		a.units.Sub(a.units, adjUnits)
+		sub.units.Sub(sub.units, adjUnits)
 	} else {
-		a.units.Add(a.units, adjUnits)
+		sub.units.Add(sub.units, adjUnits)
 	}
 	w.transactions[txID] = txRecord{kind: "ADJUSTMENT", fp: fp}
-	return w.okResp(req.TraceID, username, a)
+	return w.okResp(req.TraceID, username, a, sub, false)
 }
 
 type WebhookDispatcher struct {

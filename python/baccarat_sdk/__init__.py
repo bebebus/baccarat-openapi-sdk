@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Zero-dependency Python 3 SDK for Baccarat Live Platform B2B Operator Seamless Wallet API (v1.6.0)."""
+"""Zero-dependency Python 3 SDK for Baccarat Live Platform B2B Operator Seamless Wallet API (v1.7.0)."""
 
 from __future__ import annotations
 
@@ -13,13 +13,14 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 SANDBOX_BASE_URL = "https://api.lt.cniia.cloud"
 MAX_DETAIL_WINDOW_MS = 604_800_000  # 7 days in ms
 MAX_PAGE_SIZE = 20_000
 MAX_WEBHOOK_BODY_BYTES = 1_048_576  # 1 MiB
 MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_WALLET_BALANCES = 64
 LEDGER_SCALE = 1000
 
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -886,6 +887,17 @@ class Client:
 
 
 _NON_NEGATIVE_DECIMAL_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_CURRENCY_CODE_RE = re.compile(r"[A-Z]{3}")
+
+
+def _normalize_currency_code(raw: Any) -> str:
+    code = raw.strip().upper() if isinstance(raw, str) else ""
+    if _CURRENCY_CODE_RE.fullmatch(code) is None:
+        raise BaccaratSdkError(
+            "currency must be a 3-letter ASCII code matching ^[A-Z]{3}$",
+            "INVALID_ARGUMENT",
+        )
+    return code
 
 
 def wallet_ok(
@@ -894,6 +906,7 @@ def wallet_ok(
     currency: str,
     balance: str,
     timestamp: Optional[int] = None,
+    balances: Optional[Sequence[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     if not isinstance(balance, str) or _NON_NEGATIVE_DECIMAL_RE.fullmatch(balance) is None:
         raise BaccaratSdkError(
@@ -901,15 +914,39 @@ def wallet_ok(
             "INVALID_ARGUMENT",
         )
     ts = int(time.time() * 1000) if timestamp is None else int(timestamp)
+    data: Dict[str, Any] = {
+        "username": username,
+        "currency": currency,
+        "balance": balance,
+        "timestamp": ts,
+    }
+    if balances is not None:
+        if isinstance(balances, (str, bytes, dict)) or not isinstance(balances, (list, tuple)):
+            raise BaccaratSdkError("wallet_ok balances must be a sequence of {'currency', 'balance'} dicts", "INVALID_ARGUMENT")
+        if len(balances) > MAX_WALLET_BALANCES:
+            raise BaccaratSdkError(f"wallet_ok balances exceeds max {MAX_WALLET_BALANCES} items", "INVALID_ARGUMENT")
+        if len(balances) > 0:
+            seen: set[str] = set()
+            normalized: List[Dict[str, str]] = []
+            for item in balances:
+                if not isinstance(item, dict):
+                    raise BaccaratSdkError("wallet_ok balances item must be a dict", "INVALID_ARGUMENT")
+                code = _normalize_currency_code(item.get("currency"))
+                if code in seen:
+                    raise BaccaratSdkError(f"wallet_ok balances contains duplicate currency: {code}", "INVALID_ARGUMENT")
+                bal = item.get("balance")
+                if not isinstance(bal, str) or _NON_NEGATIVE_DECIMAL_RE.fullmatch(bal) is None:
+                    raise BaccaratSdkError(
+                        f"wallet_ok balances[{code}] balance must be a non-empty non-negative decimal string matching ^\\d+(?:\\.\\d+)?$",
+                        "INVALID_ARGUMENT",
+                    )
+                seen.add(code)
+                normalized.append({"currency": code, "balance": bal})
+            data["balances"] = normalized
     return {
         "traceId": trace_id or "",
         "status": StatusCode.SC_OK,
-        "data": {
-            "username": username,
-            "currency": currency,
-            "balance": balance,
-            "timestamp": ts,
-        },
+        "data": data,
     }
 
 
@@ -952,12 +989,40 @@ class InMemoryWallet:
         self.deducted_bets: Dict[str, Dict[str, Any]] = {}
         for username, info in (initial_accounts or {}).items():
             exponent = int(info.get("exponent", 2))
+            primary_cur = _normalize_currency_code(info["currency"])
+            currencies: Dict[str, Dict[str, Any]] = {
+                primary_cur: {
+                    "currency": primary_cur,
+                    "exponent": exponent,
+                    "balance_units": decimal_to_ledger_units(str(info.get("balance", "0.00")), exponent),
+                }
+            }
+            extras = info.get("extra_balances") if "extra_balances" in info else info.get("extraBalances")
+            if extras:
+                for extra in extras:
+                    ecur = _normalize_currency_code(extra["currency"])
+                    eexp = int(extra.get("exponent", 2))
+                    currencies[ecur] = {
+                        "currency": ecur,
+                        "exponent": eexp,
+                        "balance_units": decimal_to_ledger_units(str(extra.get("balance", "0.00")), eexp),
+                    }
             self.accounts[username] = {
-                "currency": str(info["currency"]).strip().upper(),
-                "exponent": exponent,
-                "balance_units": decimal_to_ledger_units(str(info.get("balance", "0.00")), exponent),
+                "currencies": currencies,
                 "tokens": set(info.get("tokens") or []),
                 "disabled": bool(info.get("disabled", False)),
+            }
+
+    def add_currency(self, username: str, currency: str, balance: str, exponent: int = 2) -> None:
+        with self._lock:
+            user = self.accounts.get(username)
+            if user is None:
+                raise BaccaratSdkError(f"Unknown account {username}", StatusCode.SC_USER_NOT_EXISTS)
+            code = _normalize_currency_code(currency)
+            user["currencies"][code] = {
+                "currency": code,
+                "exponent": int(exponent),
+                "balance_units": decimal_to_ledger_units(balance, int(exponent)),
             }
 
     def set_disabled(self, username: str, disabled: bool) -> None:
@@ -965,21 +1030,41 @@ class InMemoryWallet:
             if username in self.accounts:
                 self.accounts[username]["disabled"] = disabled
 
-    def _ok(self, trace_id: str, username: str, acct: Dict[str, Any]) -> Dict[str, Any]:
+    def _ok(
+        self,
+        trace_id: str,
+        username: str,
+        user: Dict[str, Any],
+        acct: Dict[str, Any],
+        include_balances: bool = False,
+    ) -> Dict[str, Any]:
+        balances = None
+        if include_balances and len(user["currencies"]) > 1:
+            balances = [
+                {
+                    "currency": c["currency"],
+                    "balance": ledger_units_to_decimal(c["balance_units"], c["exponent"]),
+                }
+                for c in user["currencies"].values()
+            ]
         return wallet_ok(
             trace_id,
             username,
             acct["currency"],
             ledger_units_to_decimal(acct["balance_units"], acct["exponent"]),
+            balances=balances,
         )
 
-    def _check_acct(self, username: str, currency: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        acct = self.accounts.get(username)
+    def _check_acct(
+        self, username: str, currency: str
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+        user = self.accounts.get(username)
+        if user is None:
+            return None, None, StatusCode.SC_USER_NOT_EXISTS
+        acct = user["currencies"].get(currency.strip().upper())
         if acct is None:
-            return None, StatusCode.SC_USER_NOT_EXISTS
-        if acct["currency"] != currency.strip().upper():
-            return None, StatusCode.SC_WRONG_CURRENCY
-        return acct, None
+            return user, None, StatusCode.SC_WRONG_CURRENCY
+        return user, acct, None
 
     def on_balance(self, req: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -991,15 +1076,15 @@ class InMemoryWallet:
         currency = _non_empty_str(req.get("currency"))
         if not username or not currency:
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_REQUEST, "message": "username and currency are required"}
-        acct, err = self._check_acct(username, currency)
-        if err or acct is None:
+        user, acct, err = self._check_acct(username, currency)
+        if err or user is None or acct is None:
             return {"traceId": trace_id, "status": err or StatusCode.SC_USER_NOT_EXISTS, "message": "Account/currency check failed"}
-        if acct["disabled"]:
+        if user["disabled"]:
             return {"traceId": trace_id, "status": StatusCode.SC_USER_DISABLED, "message": "User disabled"}
         tok = req.get("token")
-        if acct["tokens"] and (not isinstance(tok, str) or tok not in acct["tokens"]):
+        if user["tokens"] and (not isinstance(tok, str) or tok not in user["tokens"]):
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_TOKEN, "message": "Invalid token"}
-        return self._ok(trace_id, username, acct)
+        return self._ok(trace_id, username, user, acct, include_balances=True)
 
     def on_bet(self, req: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1013,21 +1098,21 @@ class InMemoryWallet:
         currency = _non_empty_str(req.get("currency"))
         if not tx_id or not bet_id or not username or not currency or req.get("amount") is None:
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_REQUEST, "message": "Missing required bet fields"}
-        acct, err = self._check_acct(username, currency)
-        if err or acct is None:
+        user, acct, err = self._check_acct(username, currency)
+        if err or user is None or acct is None:
             return {"traceId": trace_id, "status": err or StatusCode.SC_USER_NOT_EXISTS, "message": "Account/currency check failed"}
         fp = bet_fingerprint(req)
         prior = self.transactions.get(tx_id)
         if prior:
             if prior["type"] != "BET" or prior["fp"] != fp:
                 return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_DUPLICATED, "message": "Conflicting bet payload"}
-            return self._ok(trace_id, username, acct)
+            return self._ok(trace_id, username, user, acct)
         if bet_id in self.deducted_bets:
             return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_DUPLICATED, "message": "Duplicate betId"}
-        if acct["disabled"]:
+        if user["disabled"]:
             return {"traceId": trace_id, "status": StatusCode.SC_USER_DISABLED, "message": "User disabled"}
         tok = req.get("token")
-        if acct["tokens"] and (not isinstance(tok, str) or tok not in acct["tokens"]):
+        if user["tokens"] and (not isinstance(tok, str) or tok not in user["tokens"]):
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_TOKEN, "message": "Invalid token"}
         stake = decimal_to_ledger_units(req["amount"], acct["exponent"])
         if stake <= 0:
@@ -1043,7 +1128,7 @@ class InMemoryWallet:
             "stake": stake,
             "state": "DEDUCTED",
         }
-        return self._ok(trace_id, username, acct)
+        return self._ok(trace_id, username, user, acct)
 
     def on_bet_result(self, req: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1057,15 +1142,15 @@ class InMemoryWallet:
         currency = _non_empty_str(req.get("currency"))
         if not tx_id or not bet_id or not username or not currency or req.get("winAmount") is None or req.get("betAmount") is None:
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_REQUEST, "message": "Missing required bet_result fields"}
-        acct, err = self._check_acct(username, currency)
-        if err or acct is None:
+        user, acct, err = self._check_acct(username, currency)
+        if err or user is None or acct is None:
             return {"traceId": trace_id, "status": err or StatusCode.SC_USER_NOT_EXISTS, "message": "Account/currency check failed"}
         fp = bet_result_fingerprint(req)
         prior = self.transactions.get(tx_id)
         if prior:
             if prior["type"] != "SETTLE" or prior["fp"] != fp:
                 return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_DUPLICATED, "message": "Conflicting bet_result payload"}
-            return self._ok(trace_id, username, acct)
+            return self._ok(trace_id, username, user, acct)
         # Honor already-deducted betId even if player later logged out or was disabled
         orig = self.deducted_bets.get(bet_id)
         if orig is None:
@@ -1079,7 +1164,7 @@ class InMemoryWallet:
         acct["balance_units"] += win_units
         orig["state"] = "SETTLED"
         self.transactions[tx_id] = {"type": "SETTLE", "fp": fp, "empty": False}
-        return self._ok(trace_id, username, acct)
+        return self._ok(trace_id, username, user, acct)
 
     def on_rollback(self, req: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1093,8 +1178,8 @@ class InMemoryWallet:
         currency = _non_empty_str(req.get("currency"))
         if not tx_id or not bet_id or not username or not currency or req.get("amount") is None:
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_REQUEST, "message": "Missing required rollback fields"}
-        acct, err = self._check_acct(username, currency)
-        if err or acct is None:
+        user, acct, err = self._check_acct(username, currency)
+        if err or user is None or acct is None:
             return {"traceId": trace_id, "status": err or StatusCode.SC_USER_NOT_EXISTS, "message": "Account/currency check failed"}
         fp = rollback_fingerprint(req)
         prior = self.transactions.get(tx_id)
@@ -1103,7 +1188,7 @@ class InMemoryWallet:
                 return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_DUPLICATED, "message": "Conflicting rollback payload"}
             if prior["empty"]:
                 return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_NOT_EXISTS, "message": "Original betId never deducted"}
-            return self._ok(trace_id, username, acct)
+            return self._ok(trace_id, username, user, acct)
         refund = decimal_to_ledger_units(req["amount"], acct["exponent"])
         if refund <= 0:
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_REQUEST, "message": "Rollback amount must be positive"}
@@ -1118,7 +1203,7 @@ class InMemoryWallet:
         acct["balance_units"] += refund
         orig["state"] = "ROLLED_BACK"
         self.transactions[tx_id] = {"type": "ROLLBACK", "fp": fp, "empty": False}
-        return self._ok(trace_id, username, acct)
+        return self._ok(trace_id, username, user, acct)
 
     def on_adjustment(self, req: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1135,15 +1220,15 @@ class InMemoryWallet:
         reason_code = _non_empty_str(req.get("reasonCode"))
         if not tx_id or not bet_id or not username or not currency or not reason_code or req.get("amount") is None or direction not in ("CREDIT", "DEBIT"):
             return {"traceId": trace_id, "status": StatusCode.SC_INVALID_REQUEST, "message": "Missing or invalid adjustment fields"}
-        acct, err = self._check_acct(username, currency)
-        if err or acct is None:
+        user, acct, err = self._check_acct(username, currency)
+        if err or user is None or acct is None:
             return {"traceId": trace_id, "status": err or StatusCode.SC_USER_NOT_EXISTS, "message": "Account/currency check failed"}
         fp = adjustment_fingerprint(req)
         prior = self.transactions.get(tx_id)
         if prior:
             if prior["type"] != "ADJUSTMENT" or prior["fp"] != fp:
                 return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_DUPLICATED, "message": "Conflicting adjustment payload"}
-            return self._ok(trace_id, username, acct)
+            return self._ok(trace_id, username, user, acct)
         orig = self.deducted_bets.get(bet_id)
         if orig is None:
             return {"traceId": trace_id, "status": StatusCode.SC_TRANSACTION_NOT_EXISTS, "message": "Original betId not found"}
@@ -1159,7 +1244,7 @@ class InMemoryWallet:
         else:
             acct["balance_units"] += adj_units
         self.transactions[tx_id] = {"type": "ADJUSTMENT", "fp": fp, "empty": False}
-        return self._ok(trace_id, username, acct)
+        return self._ok(trace_id, username, user, acct)
 
 
 def _extract_trace_hint(raw_bytes: bytes) -> str:
@@ -1280,6 +1365,7 @@ __all__ = [
     "MAX_PAGE_SIZE",
     "MAX_WEBHOOK_BODY_BYTES",
     "MAX_HTTP_RESPONSE_BYTES",
+    "MAX_WALLET_BALANCES",
     "LEDGER_SCALE",
     "UNSET",
     "Environment",

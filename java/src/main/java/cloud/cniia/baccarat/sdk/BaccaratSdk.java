@@ -795,13 +795,45 @@ public final class BaccaratSdk {
         }
     }
 
+    public static final int MAX_WALLET_BALANCES = 64;
+
+    public static final class WalletBalanceItem {
+        public final String currency;
+        public final String balance;
+
+        public WalletBalanceItem(String currency, String balance) {
+            this.currency = currency;
+            this.balance = balance;
+        }
+    }
+
     private static final Pattern NON_NEGATIVE_DECIMAL_RE = Pattern.compile("\\A[0-9]+(?:\\.[0-9]+)?\\z");
+    private static final Pattern CURRENCY_CODE_RE = Pattern.compile("\\A[A-Z]{3}\\z");
+
+    private static String normalizeCurrencyCode(String raw) {
+        String code = raw == null ? "" : raw.trim().toUpperCase(Locale.ROOT);
+        if (!CURRENCY_CODE_RE.matcher(code).matches()) {
+            throw new SdkException("INVALID_ARGUMENT", "currency must be a 3-letter ASCII code matching ^[A-Z]{3}$");
+        }
+        return code;
+    }
 
     public static Map<String, Object> walletOk(String traceId, String username, String currency, String balance) {
-        return walletOk(traceId, username, currency, balance, System.currentTimeMillis());
+        return walletOk(traceId, username, currency, balance, System.currentTimeMillis(), null);
     }
 
     public static Map<String, Object> walletOk(String traceId, String username, String currency, String balance, long timestamp) {
+        return walletOk(traceId, username, currency, balance, timestamp, null);
+    }
+
+    public static Map<String, Object> walletOk(
+            String traceId,
+            String username,
+            String currency,
+            String balance,
+            long timestamp,
+            List<WalletBalanceItem> balances
+    ) {
         if (balance == null || !NON_NEGATIVE_DECIMAL_RE.matcher(balance).matches()) {
             throw new SdkException(
                     "INVALID_ARGUMENT",
@@ -814,6 +846,35 @@ public final class BaccaratSdk {
         data.put("currency", currency == null ? "" : currency);
         data.put("balance", balance);
         data.put("timestamp", ts);
+        if (balances != null) {
+            if (balances.size() > MAX_WALLET_BALANCES) {
+                throw new SdkException("INVALID_ARGUMENT", "walletOk balances exceeds max " + MAX_WALLET_BALANCES + " items");
+            }
+            if (!balances.isEmpty()) {
+                Set<String> seen = new HashSet<>();
+                List<Map<String, Object>> normalized = new ArrayList<>(balances.size());
+                for (WalletBalanceItem item : balances) {
+                    if (item == null) {
+                        throw new SdkException("INVALID_ARGUMENT", "walletOk balances item must not be null");
+                    }
+                    String code = normalizeCurrencyCode(item.currency);
+                    if (!seen.add(code)) {
+                        throw new SdkException("INVALID_ARGUMENT", "walletOk balances contains duplicate currency: " + code);
+                    }
+                    if (item.balance == null || !NON_NEGATIVE_DECIMAL_RE.matcher(item.balance).matches()) {
+                        throw new SdkException(
+                                "INVALID_ARGUMENT",
+                                "walletOk balances[" + code + "] balance must be a non-empty non-negative decimal string"
+                        );
+                    }
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("currency", code);
+                    row.put("balance", item.balance);
+                    normalized.add(row);
+                }
+                data.put("balances", normalized);
+            }
+        }
         Map<String, Object> r = new LinkedHashMap<>();
         r.put("traceId", traceId == null ? "" : traceId);
         r.put("status", StatusCode.SC_OK);
@@ -847,18 +908,22 @@ public final class BaccaratSdk {
     }
 
     public static final class InMemoryWallet implements WalletHandler {
-        private static final class Acct {
+        private static final class SubAcct {
             final String currency;
             final int exponent;
             BigInteger units;
-            final Set<String> tokens = new HashSet<>();
-            boolean disabled;
 
-            Acct(String currency, int exponent, BigInteger units) {
+            SubAcct(String currency, int exponent, BigInteger units) {
                 this.currency = currency;
                 this.exponent = exponent;
                 this.units = units;
             }
+        }
+
+        private static final class Acct {
+            final Map<String, SubAcct> currencies = new LinkedHashMap<>();
+            final Set<String> tokens = new HashSet<>();
+            boolean disabled;
         }
 
         private record TxRec(String type, String fp, boolean empty) {}
@@ -883,9 +948,20 @@ public final class BaccaratSdk {
         private final Map<String, BetRec> deductedBets = new HashMap<>();
 
         public synchronized void addAccount(String username, String currency, String balance, int exponent, List<String> tokens) {
-            Acct a = new Acct(currency.trim().toUpperCase(Locale.ROOT), exponent, decimalToLedgerUnits(balance, exponent, false));
+            String code = normalizeCurrencyCode(currency);
+            Acct a = new Acct();
+            a.currencies.put(code, new SubAcct(code, exponent, decimalToLedgerUnits(balance, exponent, false)));
             if (tokens != null) a.tokens.addAll(tokens);
             accounts.put(username, a);
+        }
+
+        public synchronized void addCurrency(String username, String currency, String balance, int exponent) {
+            Acct a = accounts.get(username);
+            if (a == null) {
+                throw new SdkException(StatusCode.SC_USER_NOT_EXISTS, "Unknown account " + username);
+            }
+            String code = normalizeCurrencyCode(currency);
+            a.currencies.put(code, new SubAcct(code, exponent, decimalToLedgerUnits(balance, exponent, false)));
         }
 
         public synchronized void setDisabled(String username, boolean disabled) {
@@ -893,8 +969,15 @@ public final class BaccaratSdk {
             if (a != null) a.disabled = disabled;
         }
 
-        private Map<String, Object> okResp(String traceId, String username, Acct a) {
-            return walletOk(traceId, username, a.currency, ledgerUnitsToDecimal(a.units, a.exponent));
+        private Map<String, Object> okResp(String traceId, String username, Acct a, SubAcct sub, boolean includeBalances) {
+            List<WalletBalanceItem> balances = null;
+            if (includeBalances && a.currencies.size() > 1) {
+                balances = new ArrayList<>(a.currencies.size());
+                for (SubAcct c : a.currencies.values()) {
+                    balances.add(new WalletBalanceItem(c.currency, ledgerUnitsToDecimal(c.units, c.exponent)));
+                }
+            }
+            return walletOk(traceId, username, sub.currency, ledgerUnitsToDecimal(sub.units, sub.exponent), System.currentTimeMillis(), balances);
         }
 
         @Override
@@ -907,13 +990,14 @@ public final class BaccaratSdk {
             }
             Acct a = accounts.get(username);
             if (a == null) return makeErrEnvelope(traceId, StatusCode.SC_USER_NOT_EXISTS, "User not exists");
-            if (!a.currency.equals(currency)) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
+            SubAcct sub = a.currencies.get(currency);
+            if (sub == null) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
             if (a.disabled) return makeErrEnvelope(traceId, StatusCode.SC_USER_DISABLED, "User disabled");
             Object tokObj = req == null ? null : req.get("token");
             if (!a.tokens.isEmpty() && (!(tokObj instanceof String tok) || !a.tokens.contains(tok))) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_TOKEN, "Invalid token");
             }
-            return okResp(traceId, username, a);
+            return okResp(traceId, username, a, sub, true);
         }
 
         @Override
@@ -929,7 +1013,8 @@ public final class BaccaratSdk {
             }
             Acct a = accounts.get(username);
             if (a == null) return makeErrEnvelope(traceId, StatusCode.SC_USER_NOT_EXISTS, "User not exists");
-            if (!a.currency.equals(currency)) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
+            SubAcct sub = a.currencies.get(currency);
+            if (sub == null) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
 
             String fp = betFingerprint(req);
             TxRec prior = transactions.get(txId);
@@ -937,7 +1022,7 @@ public final class BaccaratSdk {
                 if (!"BET".equals(prior.type) || !prior.fp.equals(fp)) {
                     return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "Conflict");
                 }
-                return okResp(traceId, username, a);
+                return okResp(traceId, username, a, sub, false);
             }
             if (deductedBets.containsKey(betId)) {
                 return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "Duplicate betId");
@@ -947,17 +1032,17 @@ public final class BaccaratSdk {
             if (!a.tokens.isEmpty() && (!(tokObj instanceof String tok) || !a.tokens.contains(tok))) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_TOKEN, "Invalid token");
             }
-            BigInteger stake = decimalToLedgerUnits(amount, a.exponent, false);
+            BigInteger stake = decimalToLedgerUnits(amount, sub.exponent, false);
             if (stake.signum() <= 0) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_REQUEST, "Bet amount must be positive");
             }
-            if (a.units.compareTo(stake) < 0) {
+            if (sub.units.compareTo(stake) < 0) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INSUFFICIENT_FUNDS, "Insufficient funds");
             }
-            a.units = a.units.subtract(stake);
+            sub.units = sub.units.subtract(stake);
             transactions.put(txId, new TxRec("BET", fp, false));
-            deductedBets.put(betId, new BetRec(txId, username, a.currency, stake));
-            return okResp(traceId, username, a);
+            deductedBets.put(betId, new BetRec(txId, username, sub.currency, stake));
+            return okResp(traceId, username, a, sub, false);
         }
 
         @Override
@@ -975,7 +1060,8 @@ public final class BaccaratSdk {
             }
             Acct a = accounts.get(username);
             if (a == null) return makeErrEnvelope(traceId, StatusCode.SC_USER_NOT_EXISTS, "User not exists");
-            if (!a.currency.equals(currency)) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
+            SubAcct sub = a.currencies.get(currency);
+            if (sub == null) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
 
             String fp = betResultFingerprint(req);
             TxRec prior = transactions.get(txId);
@@ -983,24 +1069,24 @@ public final class BaccaratSdk {
                 if (!"SETTLE".equals(prior.type) || !prior.fp.equals(fp)) {
                     return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "Conflict");
                 }
-                return okResp(traceId, username, a);
+                return okResp(traceId, username, a, sub, false);
             }
             BetRec orig = deductedBets.get(betId);
             if (orig == null) {
                 return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_NOT_EXISTS, "Original betId missing");
             }
-            BigInteger betAmt = decimalToLedgerUnits(betAmount, a.exponent, false);
-            BigInteger win = decimalToLedgerUnits(winAmount, a.exponent, false);
-            if (!orig.username.equals(username) || !orig.currency.equals(a.currency) || !orig.stake.equals(betAmt)) {
+            BigInteger betAmt = decimalToLedgerUnits(betAmount, sub.exponent, false);
+            BigInteger win = decimalToLedgerUnits(winAmount, sub.exponent, false);
+            if (!orig.username.equals(username) || !orig.currency.equals(sub.currency) || !orig.stake.equals(betAmt)) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_REQUEST, "bet_result mismatch");
             }
             if (!"DEDUCTED".equals(orig.state)) {
                 return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "betId already finalized");
             }
-            a.units = a.units.add(win);
+            sub.units = sub.units.add(win);
             orig.state = "SETTLED";
             transactions.put(txId, new TxRec("SETTLE", fp, false));
-            return okResp(traceId, username, a);
+            return okResp(traceId, username, a, sub, false);
         }
 
         @Override
@@ -1016,7 +1102,8 @@ public final class BaccaratSdk {
             }
             Acct a = accounts.get(username);
             if (a == null) return makeErrEnvelope(traceId, StatusCode.SC_USER_NOT_EXISTS, "User not exists");
-            if (!a.currency.equals(currency)) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
+            SubAcct sub = a.currencies.get(currency);
+            if (sub == null) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
 
             String fp = rollbackFingerprint(req);
             TxRec prior = transactions.get(txId);
@@ -1025,9 +1112,9 @@ public final class BaccaratSdk {
                     return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "Conflict");
                 }
                 if (prior.empty) return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_NOT_EXISTS, "Never deducted");
-                return okResp(traceId, username, a);
+                return okResp(traceId, username, a, sub, false);
             }
-            BigInteger refund = decimalToLedgerUnits(amount, a.exponent, false);
+            BigInteger refund = decimalToLedgerUnits(amount, sub.exponent, false);
             if (refund.signum() <= 0) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_REQUEST, "Rollback amount must be positive");
             }
@@ -1036,16 +1123,16 @@ public final class BaccaratSdk {
                 transactions.put(txId, new TxRec("ROLLBACK", fp, true));
                 return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_NOT_EXISTS, "Never deducted");
             }
-            if (!orig.username.equals(username) || !orig.currency.equals(a.currency) || !orig.stake.equals(refund)) {
+            if (!orig.username.equals(username) || !orig.currency.equals(sub.currency) || !orig.stake.equals(refund)) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_REQUEST, "Rollback mismatch");
             }
             if (!"DEDUCTED".equals(orig.state)) {
                 return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "betId already finalized");
             }
-            a.units = a.units.add(refund);
+            sub.units = sub.units.add(refund);
             orig.state = "ROLLED_BACK";
             transactions.put(txId, new TxRec("ROLLBACK", fp, false));
-            return okResp(traceId, username, a);
+            return okResp(traceId, username, a, sub, false);
         }
 
         @Override
@@ -1065,7 +1152,8 @@ public final class BaccaratSdk {
             }
             Acct a = accounts.get(username);
             if (a == null) return makeErrEnvelope(traceId, StatusCode.SC_USER_NOT_EXISTS, "User not exists");
-            if (!a.currency.equals(currency)) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
+            SubAcct sub = a.currencies.get(currency);
+            if (sub == null) return makeErrEnvelope(traceId, StatusCode.SC_WRONG_CURRENCY, "Wrong currency");
 
             String fp = adjustmentFingerprint(req);
             TxRec prior = transactions.get(txId);
@@ -1073,29 +1161,29 @@ public final class BaccaratSdk {
                 if (!"ADJUSTMENT".equals(prior.type) || !prior.fp.equals(fp)) {
                     return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_DUPLICATED, "Conflict");
                 }
-                return okResp(traceId, username, a);
+                return okResp(traceId, username, a, sub, false);
             }
             BetRec orig = deductedBets.get(betId);
             if (orig == null) {
                 return makeErrEnvelope(traceId, StatusCode.SC_TRANSACTION_NOT_EXISTS, "Original betId missing");
             }
-            if (!orig.username.equals(username) || !orig.currency.equals(a.currency)) {
+            if (!orig.username.equals(username) || !orig.currency.equals(sub.currency)) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_REQUEST, "Adjustment mismatch");
             }
-            BigInteger adjUnits = decimalToLedgerUnits(amount, a.exponent, false);
+            BigInteger adjUnits = decimalToLedgerUnits(amount, sub.exponent, false);
             if (adjUnits.signum() <= 0) {
                 return makeErrEnvelope(traceId, StatusCode.SC_INVALID_REQUEST, "Adjustment amount must be positive");
             }
             if ("DEBIT".equals(direction)) {
-                if (a.units.compareTo(adjUnits) < 0) {
+                if (sub.units.compareTo(adjUnits) < 0) {
                     return makeErrEnvelope(traceId, StatusCode.SC_INSUFFICIENT_FUNDS, "Insufficient funds");
                 }
-                a.units = a.units.subtract(adjUnits);
+                sub.units = sub.units.subtract(adjUnits);
             } else {
-                a.units = a.units.add(adjUnits);
+                sub.units = sub.units.add(adjUnits);
             }
             transactions.put(txId, new TxRec("ADJUSTMENT", fp, false));
-            return okResp(traceId, username, a);
+            return okResp(traceId, username, a, sub, false);
         }
     }
 

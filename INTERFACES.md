@@ -1,6 +1,6 @@
 > 中文 | [English](./INTERFACES.en.md)
 
-# B2B 运营商单一无缝钱包接口与状态码字典（v1.6.0）
+# B2B 运营商单一无缝钱包接口与状态码字典（v1.7.0）
 
 在线交互式文档与 OpenAPI 3.1 规范：`https://openapi.lt.cniia.cloud`
 
@@ -13,8 +13,8 @@
 | SDK 方法名（JS/Java/PHP 驼峰 \| Python/C++/Rust 蛇形 \| Go 首字母大写） | HTTP 路径 | 必填入参 | 可选入参 | 返回 `data` 核心字段 |
 | --- | --- | --- | --- | --- |
 | `ping` / `ping` / `Ping` | `POST /operator/v1/ping` | —（`traceId` 自动补全） | — | `operatorId, operatorName, callerIp, callbackConfigured, serverTime` |
-| `listTables` / `list_tables` / `ListTables` | `POST /operator/v1/game/tables` | —（`traceId` 自动补全） | `currency, pageNo (1..1000000, 默认 1), pageSize (1..200, 默认 50)` | `tables[], pageNo, pageSize, total` |
-| `createGameUrl` / `create_game_url` / `CreateGameUrl` | `POST /operator/v1/game/url` | `username, platform ("web"\|"H5"), currency, lobbyUrl, ipAddress` | `tableId, entryMode ("lobby"\|"table"\|"table_locked"), language (默认 "en")` | `gameUrl, token (b2bt_<48hex>), entryMode` |
+| `listTables` / `list_tables` / `ListTables` | `POST /operator/v1/game/tables` | —（`traceId` 自动补全） | `currency`（`v1.7.0+` 仅按该币种定价 `minBet`/`maxBet`/`chipUnit`，不再按桌台默认币种过滤台桌）, `pageNo (1..1000000, 默认 1), pageSize (1..200, 默认 50)` | `tables[], pageNo, pageSize, total` |
+| `createGameUrl` / `create_game_url` / `CreateGameUrl` | `POST /operator/v1/game/url` | `username, platform ("web"\|"H5"), currency, lobbyUrl, ipAddress` | `tableId`（`v1.7.0+` 支持跨币种直进台桌）, `entryMode ("lobby"\|"table"\|"table_locked"；table_locked 严格锁桌禁切大厅), language (默认 "en")` | `gameUrl, token (b2bt_<48hex>), entryMode` |
 | `terminateSessions` / `terminate_sessions` / `TerminateSessions` | `POST /operator/v1/game/terminate` | — | `username, scope ("USER"\|"ALL")` | `scope, username, terminatedSessions, revokedLaunchTokens` |
 | `updatePlayerStatus` / `update_player_status` / `UpdatePlayerStatus` | `POST /operator/v1/player/status` | `username` | `action ("GET"\|"SET"), status ("ACTIVE"\|"DISABLED"), bettingEnabled (boolean), resetPnlWindow (boolean), reason` | `username, status, bettingEnabled, rgRestricted, statusReason, revokedSessions, revokedLaunchTokens` |
 | `updatePlayerLimits` / `update_player_limits` / `UpdatePlayerLimits` | `POST /operator/v1/player/limits` | `username, currency` | `action ("GET"\|"SET"\|"CLEAR"), minBet, maxBet, maxTableRound, maxUserDay, maxLossPerDay, customChips[]` | `username, currency, cleared, hasOverride, minBet..customChips` |
@@ -33,7 +33,7 @@
 
 | 回调路径 | 幂等主键 `transactionId` | 商户钱包动作与特殊约定 | 成功响应 |
 | --- | --- | --- | --- |
-| `POST /wallet/balance` | 只读查询（无 `transactionId`） | 核对 `token` 与 `currency`，不改余额 | `SC_OK` + `data: { balance, currency, username, timestamp }` |
+| `POST /wallet/balance` | 只读查询（无 `transactionId`） | 核对 `token` 与 `currency`，不改余额；`v1.7.0+` 可选返回 `data.balances: [{ currency, balance }]`（最多 64 项）供游戏内与大厅切换币种，同一 `b2bt_` token 在所有返回币种间共享 | `SC_OK` + `data: { balance, currency, username, timestamp, balances? }` |
 | `POST /wallet/bet` | `bet_<32hex>` | 按 `transactionId` 幂等扣除 `amount`；余额不足回 `SC_INSUFFICIENT_FUNDS` | `SC_OK` + 最新 `balance` |
 | `POST /wallet/bet_result` | `stl_<32hex>` | 逐票结算加款 `winAmount`（`WIN` 为本金+净赢，和局 `PUSH` 同样传 `resultType = "WIN"`、`winAmount = betAmount`、`winLoss = "0.00"` 或 0 位小数币种如 `JPY` 为 `"0"`、`effectiveTurnover = "0.00"` / `"0"`，`LOSE` 传 `resultType = "LOSE"`、`winAmount = "0.00"` / `"0"`，**切勿使用 `=== "0.00"` 字符串判零**）；`v1.6.0` 起同玩家同局多张非 `REJECTED` 注单正常路径串行下发且**仅末票携带 `isEndRound: 1`**（较早票为 `0`，首投与重试完全一致）；**即使玩家会话已过期/被踢也必须放行已扣款注单入账** | `SC_OK` + 最新 `balance` |
 | `POST /wallet/rollback` | `rb_<betId>` 或 `late_<betTxId>` | 冲回原注 `amount`；**若原 `betId` 在商户侧从未扣款成功，返回 `SC_TRANSACTION_NOT_EXISTS` 即按空成功收敛** | `SC_OK` + 最新 `balance`，或 `SC_TRANSACTION_NOT_EXISTS` |
@@ -57,7 +57,7 @@
 | `SC_INVALID_GAME` | `false` | `tableId` 不存在、未初始化或未授权 |
 | `SC_USER_NOT_EXISTS` | `false` | 用户从未映射（如未调 `game/url` 直接调 `terminate`） |
 | `SC_USER_DISABLED` | `false` | 玩家停用或命中自我排除/冷静期 |
-| `SC_WRONG_CURRENCY` | `false` | 请求币种与桌台币种或玩家钱包币种不一致 |
+| `SC_WRONG_CURRENCY` | `false` | 玩家钱包币种与请求币种不一致（`v1.7.0+` `game/url` 支持跨币种直进台桌，不再因桌台默认币种拒签） |
 | `SC_CURRENCY_NOT_SUPPORTED` | `false` | 平台或商户未开通该币种 |
 | `SC_INSUFFICIENT_FUNDS` | `false` | 玩家可用余额不足 |
 | `SC_TRANSACTION_DUPLICATED` | `false` | 同一 `transactionId` 携带不同业务参数（冲突） |

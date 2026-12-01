@@ -934,6 +934,137 @@ class TestBaccaratPythonSdk(unittest.TestCase):
         for ts in seen_timestamps:
             self.assertRegex(ts, r"^\d{13}$")
 
+    def test_v170_multi_currency_wallet_balances_and_shared_token(self) -> None:
+        api_key = "ak_v170_py_multicurrency_0001"
+        secret = "dGVzdF9zZWNyZXRfNDBfY2hhcnNfYmFzZTY0dXJsX2s"
+        tok = "b2bt_v17_py_multicurrency_0123456789abcdef01234567"
+
+        legacy = wallet_ok("t_py_v17_legacy", "p_mc", "USD", "1000.00", 1763612000000)
+        self.assertNotIn("balances", legacy["data"])
+
+        empty_bal = wallet_ok("t_py_v17_empty", "p_mc", "USD", "1000.00", 1763612000000, balances=[])
+        self.assertNotIn("balances", empty_bal["data"])
+
+        multi = wallet_ok(
+            "t_py_v17_multi",
+            "p_mc",
+            "USD",
+            "1000.00",
+            1763612000000,
+            balances=[
+                {"currency": " usd ", "balance": "1000.00"},
+                {"currency": "cny", "balance": "7200.00"},
+                {"currency": "JPY", "balance": "150000"},
+            ],
+        )
+        self.assertEqual(
+            multi["data"]["balances"],
+            [
+                {"currency": "USD", "balance": "1000.00"},
+                {"currency": "CNY", "balance": "7200.00"},
+                {"currency": "JPY", "balance": "150000"},
+            ],
+        )
+
+        over64 = [
+            {"currency": f"{chr(65 + i // 26)}{chr(65 + i % 26)}A", "balance": "1.00"}
+            for i in range(65)
+        ]
+        for bad in (
+            "not-a-list",
+            [{"currency": "US", "balance": "10.00"}],
+            [{"currency": "USDT", "balance": "10.00"}],
+            [{"currency": "USD", "balance": "-1.00"}],
+            [{"currency": "USD", "balance": "10.00"}, {"currency": "usd", "balance": "20.00"}],
+            over64,
+        ):
+            with self.assertRaises(BaccaratSdkError) as ctx:
+                wallet_ok("t_py_v17_bad", "p_mc", "USD", "100.00", 1763612000000, balances=bad)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+
+        wallet = InMemoryWallet({
+            "p_mc": {
+                "currency": "USD",
+                "balance": "1000.00",
+                "exponent": 2,
+                "tokens": [tok],
+                "extra_balances": [{"currency": "CNY", "balance": "7200.00", "exponent": 2}],
+            }
+        })
+        wallet.add_currency("p_mc", "JPY", "50000", 0)
+        disp = WebhookDispatcher.from_credentials(api_key, secret, wallet)
+
+        def call_wh(route: str, obj: dict) -> dict:
+            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            sc, body = disp.handle(route, api_key, sign_body(raw, secret), raw)
+            self.assertEqual(sc, 200)
+            return body
+
+        bal_usd = call_wh("/wallet/balance", {"traceId": "t_mc_1", "username": "p_mc", "currency": "USD", "token": tok})
+        self.assertEqual(bal_usd["status"], StatusCode.SC_OK)
+        self.assertEqual(bal_usd["data"]["balance"], "1000.00")
+        self.assertEqual(
+            bal_usd["data"]["balances"],
+            [
+                {"currency": "USD", "balance": "1000.00"},
+                {"currency": "CNY", "balance": "7200.00"},
+                {"currency": "JPY", "balance": "50000"},
+            ],
+        )
+
+        bal_eur = call_wh("/wallet/balance", {"traceId": "t_mc_2", "username": "p_mc", "currency": "EUR", "token": tok})
+        self.assertEqual(bal_eur["status"], StatusCode.SC_WRONG_CURRENCY)
+
+        bet_jpy = call_wh("/wallet/bet", {
+            "traceId": "t_mc_bet_jpy",
+            "transactionId": "bet_py_mc_jpy_1",
+            "betId": "tkt_py_mc_jpy_1",
+            "externalTransactionId": "tkt_py_mc_jpy_1",
+            "roundId": "rnd_py_mc_1",
+            "username": "p_mc",
+            "currency": "JPY",
+            "gameCode": "BACCARAT:T-A2",
+            "amount": "1000",
+            "token": tok,
+        })
+        self.assertEqual(bet_jpy["status"], StatusCode.SC_OK)
+        self.assertEqual(bet_jpy["data"]["balance"], "49000")
+        self.assertNotIn("balances", bet_jpy["data"])
+
+        stl_jpy = call_wh("/wallet/bet_result", {
+            "traceId": "t_mc_stl_jpy",
+            "transactionId": "stl_py_mc_jpy_1",
+            "betId": "tkt_py_mc_jpy_1",
+            "externalTransactionId": "tkt_py_mc_jpy_1",
+            "roundId": "rnd_py_mc_1",
+            "username": "p_mc",
+            "currency": "JPY",
+            "gameCode": "BACCARAT:T-A2",
+            "betAmount": "1000",
+            "winAmount": "2000",
+            "effectiveTurnover": "1000",
+            "winLoss": "1000",
+            "jackpotAmount": "0",
+            "resultType": "WIN",
+            "isFreespin": 0,
+            "isEndRound": 1,
+            "betTime": 1763612001000,
+        })
+        self.assertEqual(stl_jpy["status"], StatusCode.SC_OK)
+        self.assertEqual(stl_jpy["data"]["balance"], "51000")
+
+        bal_after = call_wh("/wallet/balance", {"traceId": "t_mc_3", "username": "p_mc", "currency": "CNY", "token": tok})
+        self.assertEqual(bal_after["status"], StatusCode.SC_OK)
+        self.assertEqual(bal_after["data"]["balance"], "7200.00")
+        self.assertEqual(
+            bal_after["data"]["balances"],
+            [
+                {"currency": "USD", "balance": "1000.00"},
+                {"currency": "CNY", "balance": "7200.00"},
+                {"currency": "JPY", "balance": "51000"},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

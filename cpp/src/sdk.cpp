@@ -840,6 +840,18 @@ bool is_valid_non_negative_decimal(const std::string& s) {
     }
     return true;
 }
+std::string normalize_currency_code(const std::string& raw) {
+    std::string code = to_upper(trim(raw));
+    if (code.size() != 3) {
+        throw SdkError("INVALID_ARGUMENT", "currency must be a 3-letter ASCII code matching ^[A-Z]{3}$");
+    }
+    for (char c : code) {
+        if (c < 'A' || c > 'Z') {
+            throw SdkError("INVALID_ARGUMENT", "currency must be a 3-letter ASCII code matching ^[A-Z]{3}$");
+        }
+    }
+    return code;
+}
 } // namespace
 
 Json wallet_ok(
@@ -849,11 +861,25 @@ Json wallet_ok(
     const std::string& balance,
     int64_t timestamp_ms
 ) {
+    return wallet_ok_with_balances(trace_id, username, currency, balance, {}, timestamp_ms);
+}
+
+Json wallet_ok_with_balances(
+    const std::string& trace_id,
+    const std::string& username,
+    const std::string& currency,
+    const std::string& balance,
+    const std::vector<WalletBalanceItem>& balances,
+    int64_t timestamp_ms
+) {
     if (!is_valid_non_negative_decimal(balance)) {
         throw SdkError(
             "INVALID_ARGUMENT",
             "wallet_ok balance must be a non-empty non-negative decimal string matching ^\\d+(?:\\.\\d+)?$"
         );
+    }
+    if (balances.size() > MAX_WALLET_BALANCES) {
+        throw SdkError("INVALID_ARGUMENT", "wallet_ok_with_balances balances exceeds max 64 items");
     }
     int64_t ts = timestamp_ms;
     if (ts <= 0) {
@@ -866,6 +892,25 @@ Json wallet_ok(
     data.set("currency", Json(currency));
     data.set("balance", Json(balance));
     data.set("timestamp", Json(ts));
+    if (!balances.empty()) {
+        std::set<std::string> seen;
+        Json::Array arr;
+        arr.reserve(balances.size());
+        for (const auto& item : balances) {
+            std::string code = normalize_currency_code(item.currency);
+            if (!seen.insert(code).second) {
+                throw SdkError("INVALID_ARGUMENT", "wallet_ok_with_balances duplicate currency: " + code);
+            }
+            if (!is_valid_non_negative_decimal(item.balance)) {
+                throw SdkError("INVALID_ARGUMENT", "wallet_ok_with_balances item balance must be a non-empty non-negative decimal string");
+            }
+            Json row = Json::object();
+            row.set("currency", Json(code));
+            row.set("balance", Json(item.balance));
+            arr.push_back(std::move(row));
+        }
+        data.set("balances", Json(std::move(arr)));
+    }
 
     Json r = Json::object();
     r.set("traceId", Json(trace_id));
@@ -907,12 +952,30 @@ void InMemoryWallet::add_account(
     const std::vector<std::string>& tokens
 ) {
     std::lock_guard<std::mutex> lk(mu_);
+    std::string code = normalize_currency_code(currency);
     Account a;
-    a.currency = to_upper(trim(currency));
-    a.exponent = exponent;
-    a.units = decimal_to_ledger_units(balance, exponent, false);
+    a.order.push_back(code);
+    a.currencies[code] = SubAccount{code, exponent, decimal_to_ledger_units(balance, exponent, false)};
     for (const auto& t : tokens) a.tokens.insert(t);
     accounts_[username] = std::move(a);
+}
+
+void InMemoryWallet::add_currency(
+    const std::string& username,
+    const std::string& currency,
+    const std::string& balance,
+    int exponent
+) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = accounts_.find(username);
+    if (it == accounts_.end()) {
+        throw SdkError(StatusCode::SC_USER_NOT_EXISTS, "Unknown account " + username);
+    }
+    std::string code = normalize_currency_code(currency);
+    if (it->second.currencies.count(code) == 0) {
+        it->second.order.push_back(code);
+    }
+    it->second.currencies[code] = SubAccount{code, exponent, decimal_to_ledger_units(balance, exponent, false)};
 }
 
 void InMemoryWallet::set_disabled(const std::string& username, bool disabled) {
@@ -921,8 +984,23 @@ void InMemoryWallet::set_disabled(const std::string& username, bool disabled) {
     if (it != accounts_.end()) it->second.disabled = disabled;
 }
 
-Json InMemoryWallet::ok_envelope(const std::string& trace_id, const std::string& username, const Account& acct) const {
-    return wallet_ok(trace_id, username, acct.currency, ledger_units_to_decimal(acct.units, acct.exponent));
+Json InMemoryWallet::ok_envelope(
+    const std::string& trace_id,
+    const std::string& username,
+    const Account& acct,
+    const SubAccount& sub,
+    bool include_balances
+) const {
+    if (include_balances && acct.order.size() > 1) {
+        std::vector<WalletBalanceItem> items;
+        items.reserve(acct.order.size());
+        for (const auto& code : acct.order) {
+            const auto& c = acct.currencies.at(code);
+            items.push_back(WalletBalanceItem{c.currency, ledger_units_to_decimal(c.units, c.exponent)});
+        }
+        return wallet_ok_with_balances(trace_id, username, sub.currency, ledger_units_to_decimal(sub.units, sub.exponent), items);
+    }
+    return wallet_ok(trace_id, username, sub.currency, ledger_units_to_decimal(sub.units, sub.exponent));
 }
 
 Json InMemoryWallet::err_envelope(const std::string& trace_id, const std::string& status, const std::string& msg) {
@@ -937,12 +1015,13 @@ Json InMemoryWallet::on_balance(const Json& req) {
     if (u.empty() || cur.empty()) return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "username and currency required");
     auto it = accounts_.find(u);
     if (it == accounts_.end()) return err_envelope(tid, StatusCode::SC_USER_NOT_EXISTS, "User missing");
-    if (it->second.currency != cur) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
+    auto sub_it = it->second.currencies.find(cur);
+    if (sub_it == it->second.currencies.end()) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
     if (it->second.disabled) return err_envelope(tid, StatusCode::SC_USER_DISABLED, "Disabled");
     if (!it->second.tokens.empty() && it->second.tokens.count(req.at("token").as_string()) == 0) {
         return err_envelope(tid, StatusCode::SC_INVALID_TOKEN, "Invalid token");
     }
-    return ok_envelope(tid, u, it->second);
+    return ok_envelope(tid, u, it->second, sub_it->second, true);
 }
 
 Json InMemoryWallet::on_bet(const Json& req) {
@@ -958,7 +1037,8 @@ Json InMemoryWallet::on_bet(const Json& req) {
     }
     auto it = accounts_.find(u);
     if (it == accounts_.end()) return err_envelope(tid, StatusCode::SC_USER_NOT_EXISTS, "User missing");
-    if (it->second.currency != cur) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
+    auto sub_it = it->second.currencies.find(cur);
+    if (sub_it == it->second.currencies.end()) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
 
     std::string fp = bet_fingerprint(req);
     auto tx_it = transactions_.find(tx_id);
@@ -966,7 +1046,7 @@ Json InMemoryWallet::on_bet(const Json& req) {
         if (tx_it->second.type != "BET" || tx_it->second.fp != fp) {
             return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "Conflict");
         }
-        return ok_envelope(tid, u, it->second);
+        return ok_envelope(tid, u, it->second, sub_it->second, false);
     }
     if (deducted_bets_.count(bet_id) > 0) {
         return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "Duplicate betId");
@@ -975,17 +1055,17 @@ Json InMemoryWallet::on_bet(const Json& req) {
     if (!it->second.tokens.empty() && it->second.tokens.count(req.at("token").as_string()) == 0) {
         return err_envelope(tid, StatusCode::SC_INVALID_TOKEN, "Invalid token");
     }
-    std::string stake = decimal_to_ledger_units(amt_str, it->second.exponent, false);
+    std::string stake = decimal_to_ledger_units(amt_str, sub_it->second.exponent, false);
     if (compare_unsigned(stake, "0") <= 0) {
         return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "Bet amount must be positive");
     }
-    if (compare_unsigned(it->second.units, stake) < 0) {
+    if (compare_unsigned(sub_it->second.units, stake) < 0) {
         return err_envelope(tid, StatusCode::SC_INSUFFICIENT_FUNDS, "Insufficient funds");
     }
-    it->second.units = sub_unsigned(it->second.units, stake);
+    sub_it->second.units = sub_unsigned(sub_it->second.units, stake);
     transactions_[tx_id] = TxRec{"BET", fp, false};
-    deducted_bets_[bet_id] = BetRec{tx_id, u, it->second.currency, stake, "DEDUCTED"};
-    return ok_envelope(tid, u, it->second);
+    deducted_bets_[bet_id] = BetRec{tx_id, u, sub_it->second.currency, stake, "DEDUCTED"};
+    return ok_envelope(tid, u, it->second, sub_it->second, false);
 }
 
 Json InMemoryWallet::on_bet_result(const Json& req) {
@@ -1002,7 +1082,8 @@ Json InMemoryWallet::on_bet_result(const Json& req) {
     }
     auto it = accounts_.find(u);
     if (it == accounts_.end()) return err_envelope(tid, StatusCode::SC_USER_NOT_EXISTS, "User missing");
-    if (it->second.currency != cur) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
+    auto sub_it = it->second.currencies.find(cur);
+    if (sub_it == it->second.currencies.end()) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
 
     std::string fp = bet_result_fingerprint(req);
     auto tx_it = transactions_.find(tx_id);
@@ -1010,24 +1091,24 @@ Json InMemoryWallet::on_bet_result(const Json& req) {
         if (tx_it->second.type != "SETTLE" || tx_it->second.fp != fp) {
             return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "Conflict");
         }
-        return ok_envelope(tid, u, it->second);
+        return ok_envelope(tid, u, it->second, sub_it->second, false);
     }
     auto bet_it = deducted_bets_.find(bet_id);
     if (bet_it == deducted_bets_.end()) {
         return err_envelope(tid, StatusCode::SC_TRANSACTION_NOT_EXISTS, "Original betId missing");
     }
-    std::string bet_units = decimal_to_ledger_units(bet_amt_str, it->second.exponent, false);
-    std::string win = decimal_to_ledger_units(win_str, it->second.exponent, false);
-    if (bet_it->second.username != u || bet_it->second.currency != it->second.currency || bet_it->second.stake != bet_units) {
+    std::string bet_units = decimal_to_ledger_units(bet_amt_str, sub_it->second.exponent, false);
+    std::string win = decimal_to_ledger_units(win_str, sub_it->second.exponent, false);
+    if (bet_it->second.username != u || bet_it->second.currency != sub_it->second.currency || bet_it->second.stake != bet_units) {
         return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "bet_result mismatch");
     }
     if (bet_it->second.state != "DEDUCTED") {
         return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "betId already finalized");
     }
-    it->second.units = add_unsigned(it->second.units, win);
+    sub_it->second.units = add_unsigned(sub_it->second.units, win);
     bet_it->second.state = "SETTLED";
     transactions_[tx_id] = TxRec{"SETTLE", fp, false};
-    return ok_envelope(tid, u, it->second);
+    return ok_envelope(tid, u, it->second, sub_it->second, false);
 }
 
 Json InMemoryWallet::on_rollback(const Json& req) {
@@ -1043,7 +1124,8 @@ Json InMemoryWallet::on_rollback(const Json& req) {
     }
     auto it = accounts_.find(u);
     if (it == accounts_.end()) return err_envelope(tid, StatusCode::SC_USER_NOT_EXISTS, "User missing");
-    if (it->second.currency != cur) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
+    auto sub_it = it->second.currencies.find(cur);
+    if (sub_it == it->second.currencies.end()) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
 
     std::string fp = rollback_fingerprint(req);
     auto tx_it = transactions_.find(tx_id);
@@ -1052,9 +1134,9 @@ Json InMemoryWallet::on_rollback(const Json& req) {
             return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "Conflict");
         }
         if (tx_it->second.empty) return err_envelope(tid, StatusCode::SC_TRANSACTION_NOT_EXISTS, "Never deducted");
-        return ok_envelope(tid, u, it->second);
+        return ok_envelope(tid, u, it->second, sub_it->second, false);
     }
-    std::string refund = decimal_to_ledger_units(amt_str, it->second.exponent, false);
+    std::string refund = decimal_to_ledger_units(amt_str, sub_it->second.exponent, false);
     if (compare_unsigned(refund, "0") <= 0) {
         return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "Rollback amount must be positive");
     }
@@ -1063,16 +1145,16 @@ Json InMemoryWallet::on_rollback(const Json& req) {
         transactions_[tx_id] = TxRec{"ROLLBACK", fp, true};
         return err_envelope(tid, StatusCode::SC_TRANSACTION_NOT_EXISTS, "Never deducted");
     }
-    if (bet_it->second.username != u || bet_it->second.currency != it->second.currency || bet_it->second.stake != refund) {
+    if (bet_it->second.username != u || bet_it->second.currency != sub_it->second.currency || bet_it->second.stake != refund) {
         return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "Rollback mismatch");
     }
     if (bet_it->second.state != "DEDUCTED") {
         return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "betId already finalized");
     }
-    it->second.units = add_unsigned(it->second.units, refund);
+    sub_it->second.units = add_unsigned(sub_it->second.units, refund);
     bet_it->second.state = "ROLLED_BACK";
     transactions_[tx_id] = TxRec{"ROLLBACK", fp, false};
-    return ok_envelope(tid, u, it->second);
+    return ok_envelope(tid, u, it->second, sub_it->second, false);
 }
 
 Json InMemoryWallet::on_adjustment(const Json& req) {
@@ -1090,7 +1172,8 @@ Json InMemoryWallet::on_adjustment(const Json& req) {
     }
     auto it = accounts_.find(u);
     if (it == accounts_.end()) return err_envelope(tid, StatusCode::SC_USER_NOT_EXISTS, "User missing");
-    if (it->second.currency != cur) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
+    auto sub_it = it->second.currencies.find(cur);
+    if (sub_it == it->second.currencies.end()) return err_envelope(tid, StatusCode::SC_WRONG_CURRENCY, "Wrong currency");
 
     std::string fp = adjustment_fingerprint(req);
     auto tx_it = transactions_.find(tx_id);
@@ -1098,29 +1181,29 @@ Json InMemoryWallet::on_adjustment(const Json& req) {
         if (tx_it->second.type != "ADJUSTMENT" || tx_it->second.fp != fp) {
             return err_envelope(tid, StatusCode::SC_TRANSACTION_DUPLICATED, "Conflict");
         }
-        return ok_envelope(tid, u, it->second);
+        return ok_envelope(tid, u, it->second, sub_it->second, false);
     }
     auto bet_it = deducted_bets_.find(bet_id);
     if (bet_it == deducted_bets_.end()) {
         return err_envelope(tid, StatusCode::SC_TRANSACTION_NOT_EXISTS, "Original betId missing");
     }
-    if (bet_it->second.username != u || bet_it->second.currency != it->second.currency) {
+    if (bet_it->second.username != u || bet_it->second.currency != sub_it->second.currency) {
         return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "Adjustment mismatch");
     }
-    std::string adj_units = decimal_to_ledger_units(amt_str, it->second.exponent, false);
+    std::string adj_units = decimal_to_ledger_units(amt_str, sub_it->second.exponent, false);
     if (compare_unsigned(adj_units, "0") <= 0) {
         return err_envelope(tid, StatusCode::SC_INVALID_REQUEST, "Adjustment amount must be positive");
     }
     if (dir == "DEBIT") {
-        if (compare_unsigned(it->second.units, adj_units) < 0) {
+        if (compare_unsigned(sub_it->second.units, adj_units) < 0) {
             return err_envelope(tid, StatusCode::SC_INSUFFICIENT_FUNDS, "Insufficient funds");
         }
-        it->second.units = sub_unsigned(it->second.units, adj_units);
+        sub_it->second.units = sub_unsigned(sub_it->second.units, adj_units);
     } else {
-        it->second.units = add_unsigned(it->second.units, adj_units);
+        sub_it->second.units = add_unsigned(sub_it->second.units, adj_units);
     }
     transactions_[tx_id] = TxRec{"ADJUSTMENT", fp, false};
-    return ok_envelope(tid, u, it->second);
+    return ok_envelope(tid, u, it->second, sub_it->second, false);
 }
 
 WebhookDispatcher::WebhookDispatcher(const Config& cfg, WalletHandler& wallet)

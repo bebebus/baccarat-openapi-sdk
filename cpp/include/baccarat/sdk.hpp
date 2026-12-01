@@ -17,6 +17,7 @@ constexpr const char* SANDBOX_BASE_URL = "https://api.lt.cniia.cloud";
 constexpr int64_t MAX_DETAIL_WINDOW_MS = 604800000LL;
 constexpr int MAX_PAGE_SIZE = 20000;
 constexpr size_t MAX_WEBHOOK_BODY_BYTES = 1048576;
+constexpr size_t MAX_WALLET_BALANCES = 64;
 
 enum class Environment { Sandbox, Production };
 
@@ -148,11 +149,24 @@ private:
 };
 
 // 5. Seamless Wallet Pluggable WalletHandler, WebhookDispatcher & InMemoryWallet
+struct WalletBalanceItem {
+    std::string currency;
+    std::string balance;
+};
+
 Json wallet_ok(
     const std::string& trace_id,
     const std::string& username,
     const std::string& currency,
     const std::string& balance,
+    int64_t timestamp_ms = 0
+);
+Json wallet_ok_with_balances(
+    const std::string& trace_id,
+    const std::string& username,
+    const std::string& currency,
+    const std::string& balance,
+    const std::vector<WalletBalanceItem>& balances,
     int64_t timestamp_ms = 0
 );
 Json wallet_error(
@@ -180,6 +194,12 @@ public:
         int exponent = 2,
         const std::vector<std::string>& tokens = {}
     );
+    void add_currency(
+        const std::string& username,
+        const std::string& currency,
+        const std::string& balance,
+        int exponent = 2
+    );
     void set_disabled(const std::string& username, bool disabled);
 
     Json on_balance(const Json& req) override;
@@ -189,10 +209,14 @@ public:
     Json on_adjustment(const Json& req) override;
 
 private:
-    struct Account {
+    struct SubAccount {
         std::string currency;
         int exponent = 2;
         std::string units = "0";
+    };
+    struct Account {
+        std::vector<std::string> order;
+        std::map<std::string, SubAccount> currencies;
         std::set<std::string> tokens;
         bool disabled = false;
     };
@@ -214,7 +238,13 @@ private:
     std::map<std::string, TxRec> transactions_;
     std::map<std::string, BetRec> deducted_bets_;
 
-    Json ok_envelope(const std::string& trace_id, const std::string& username, const Account& acct) const;
+    Json ok_envelope(
+        const std::string& trace_id,
+        const std::string& username,
+        const Account& acct,
+        const SubAccount& sub,
+        bool include_balances = false
+    ) const;
     static Json err_envelope(const std::string& trace_id, const std::string& status, const std::string& msg);
 };
 

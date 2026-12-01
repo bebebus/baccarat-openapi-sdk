@@ -990,6 +990,107 @@ int main() {
     stl_last_retry.set("traceId", Json("tr_stl_v16_2_retry"));
     require_eq(dispatch_v16_with_ts("/wallet/bet_result", stl_last_retry, "1764200005000").at("data").at("balance").as_string(), "1020.00", "v16:settleLastReplay");
 
+    // 9. v1.7.0 multi-currency wallet/balance data.balances[] & shared-token InMemoryWallet
+    Json v17_legacy = wallet_ok("t_cpp_v17_legacy", "p_mc", "USD", "1000.00", 1763612000000LL);
+    require_true(!v17_legacy.at("data").contains("balances"), "v17:legacyOmitsBalances");
+    Json v17_multi = wallet_ok_with_balances("t_cpp_v17_multi", "p_mc", "USD", "1000.00", {
+        {" usd ", "1000.00"},
+        {"cny", "7200.00"},
+        {"JPY", "150000"}
+    }, 1763612000000LL);
+    require_true(v17_multi.at("data").at("balances").as_array().size() == 3, "v17:multiCount");
+    require_eq(v17_multi.at("data").at("balances").as_array()[0].at("currency").as_string(), "USD", "v17:multiCur0");
+    require_eq(v17_multi.at("data").at("balances").as_array()[1].at("currency").as_string(), "CNY", "v17:multiCur1");
+    require_eq(v17_multi.at("data").at("balances").as_array()[2].at("balance").as_string(), "150000", "v17:multiBal2");
+
+    std::vector<WalletBalanceItem> over64;
+    for (int i = 0; i < 65; ++i) {
+        std::string c;
+        c.push_back(static_cast<char>('A' + i / 26));
+        c.push_back(static_cast<char>('A' + i % 26));
+        c.push_back('A');
+        over64.push_back({c, "1.00"});
+    }
+    for (const auto& bad : std::vector<std::vector<WalletBalanceItem>>{
+        {{"US", "10.00"}},
+        {{"USD", "-1.00"}},
+        {{"USD", "10.00"}, {"usd", "20.00"}},
+        over64
+    }) {
+        bool threw = false;
+        try {
+            (void)wallet_ok_with_balances("t_bad", "p_mc", "USD", "100.00", bad, 1763612000000LL);
+        } catch (const SdkError& e) {
+            threw = (e.code == "INVALID_ARGUMENT");
+        }
+        require_true(threw, "v17:badBalancesRejected");
+    }
+
+    InMemoryWallet mc_wallet;
+    mc_wallet.add_account("p_mc", "USD", "1000.00", 2, {tok});
+    mc_wallet.add_currency("p_mc", "CNY", "7200.00", 2);
+    mc_wallet.add_currency("p_mc", "JPY", "50000", 0);
+    WebhookDispatcher mc_disp(api_key, secret, mc_wallet);
+    auto call_mc = [&](const std::string& route, const Json& payload) -> Json {
+        std::string raw = payload.dump();
+        return mc_disp.handle(route, api_key, sign_body(raw, secret), raw);
+    };
+
+    Json mc_bal_req = Json::object();
+    mc_bal_req.set("traceId", Json("t_cpp_mc_1"));
+    mc_bal_req.set("username", Json("p_mc"));
+    mc_bal_req.set("currency", Json("USD"));
+    mc_bal_req.set("token", Json(tok));
+    Json mc_bal_res = call_mc("/wallet/balance", mc_bal_req);
+    require_eq(mc_bal_res.at("status").as_string(), StatusCode::SC_OK, "v17:mcBalStatus");
+    require_true(mc_bal_res.at("data").at("balances").as_array().size() == 3, "v17:mcBalLen");
+    require_eq(mc_bal_res.at("data").at("balances").as_array()[2].at("balance").as_string(), "50000", "v17:mcBalJpyInit");
+
+    Json mc_eur_req = mc_bal_req;
+    mc_eur_req.set("currency", Json("EUR"));
+    require_eq(call_mc("/wallet/balance", mc_eur_req).at("status").as_string(), StatusCode::SC_WRONG_CURRENCY, "v17:mcEurWrongCur");
+
+    Json mc_bet_req = Json::object();
+    mc_bet_req.set("traceId", Json("t_cpp_mc_bet"));
+    mc_bet_req.set("transactionId", Json("bet_cpp_mc_1"));
+    mc_bet_req.set("betId", Json("tkt_cpp_mc_1"));
+    mc_bet_req.set("externalTransactionId", Json("tkt_cpp_mc_1"));
+    mc_bet_req.set("roundId", Json("rnd_cpp_mc_1"));
+    mc_bet_req.set("username", Json("p_mc"));
+    mc_bet_req.set("currency", Json("JPY"));
+    mc_bet_req.set("gameCode", Json("BACCARAT:T-A2"));
+    mc_bet_req.set("token", Json(tok));
+    mc_bet_req.set("amount", Json("1000"));
+    Json mc_bet_res = call_mc("/wallet/bet", mc_bet_req);
+    require_eq(mc_bet_res.at("status").as_string(), StatusCode::SC_OK, "v17:mcBetStatus");
+    require_eq(mc_bet_res.at("data").at("balance").as_string(), "49000", "v17:mcBetBal");
+    require_true(!mc_bet_res.at("data").contains("balances"), "v17:mcBetOmitsBalances");
+
+    Json mc_stl_req = Json::object();
+    mc_stl_req.set("traceId", Json("t_cpp_mc_stl"));
+    mc_stl_req.set("transactionId", Json("stl_cpp_mc_1"));
+    mc_stl_req.set("betId", Json("tkt_cpp_mc_1"));
+    mc_stl_req.set("externalTransactionId", Json("tkt_cpp_mc_1"));
+    mc_stl_req.set("roundId", Json("rnd_cpp_mc_1"));
+    mc_stl_req.set("username", Json("p_mc"));
+    mc_stl_req.set("currency", Json("JPY"));
+    mc_stl_req.set("gameCode", Json("BACCARAT:T-A2"));
+    mc_stl_req.set("betAmount", Json("1000"));
+    mc_stl_req.set("winAmount", Json("2000"));
+    mc_stl_req.set("effectiveTurnover", Json("1000"));
+    mc_stl_req.set("winLoss", Json("1000"));
+    mc_stl_req.set("jackpotAmount", Json("0"));
+    mc_stl_req.set("resultType", Json("WIN"));
+    mc_stl_req.set("isFreespin", Json(0));
+    mc_stl_req.set("isEndRound", Json(1));
+    mc_stl_req.set("betTime", Json(static_cast<int64_t>(1764200000100LL)));
+    Json mc_stl_res = call_mc("/wallet/bet_result", mc_stl_req);
+    require_eq(mc_stl_res.at("status").as_string(), StatusCode::SC_OK, "v17:mcStlStatus");
+    require_eq(mc_stl_res.at("data").at("balance").as_string(), "51000", "v17:mcStlBal");
+
+    Json mc_bal_after = call_mc("/wallet/balance", mc_bal_req);
+    require_eq(mc_bal_after.at("data").at("balances").as_array()[2].at("balance").as_string(), "51000", "v17:mcBalJpyAfter");
+
     std::cout << "C++17 SDK: ALL TESTS PASSED\n";
     return 0;
 }

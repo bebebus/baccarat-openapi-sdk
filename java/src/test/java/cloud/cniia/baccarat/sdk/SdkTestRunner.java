@@ -1146,6 +1146,92 @@ public final class SdkTestRunner {
             wbSrv.stop(0);
         }
 
+        // 7. v1.7.0 multi-currency wallet/balance data.balances[] & shared-token InMemoryWallet
+        Map<String, Object> legacyOk = BaccaratSdk.walletOk("t_j_v17_legacy", "p_mc", "USD", "1000.00", 1763612000000L);
+        checkEq(((Map<?, ?>) legacyOk.get("data")).containsKey("balances"), false, "v170:legacyOmitsBalances");
+        Map<String, Object> emptyOk = BaccaratSdk.walletOk("t_j_v17_empty", "p_mc", "USD", "1000.00", 1763612000000L, List.of());
+        checkEq(((Map<?, ?>) emptyOk.get("data")).containsKey("balances"), false, "v170:emptyOmitsBalances");
+        Map<String, Object> multiOk = BaccaratSdk.walletOk("t_j_v17_multi", "p_mc", "USD", "1000.00", 1763612000000L, List.of(
+                new BaccaratSdk.WalletBalanceItem(" usd ", "1000.00"),
+                new BaccaratSdk.WalletBalanceItem("cny", "7200.00"),
+                new BaccaratSdk.WalletBalanceItem("JPY", "150000")
+        ));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> multiList = (List<Map<String, Object>>) ((Map<?, ?>) multiOk.get("data")).get("balances");
+        checkEq(multiList.size(), 3, "v170:multiSize");
+        checkEq(multiList.get(0).get("currency"), "USD", "v170:multiCur0");
+        checkEq(multiList.get(1).get("currency"), "CNY", "v170:multiCur1");
+        checkEq(multiList.get(2).get("balance"), "150000", "v170:multiBal2");
+
+        List<BaccaratSdk.WalletBalanceItem> over64 = new java.util.ArrayList<>();
+        for (int i = 0; i < 65; i++) {
+            over64.add(new BaccaratSdk.WalletBalanceItem("" + (char) ('A' + i / 26) + (char) ('A' + i % 26) + "A", "1.00"));
+        }
+        List<List<BaccaratSdk.WalletBalanceItem>> badLists = List.of(
+                List.of(new BaccaratSdk.WalletBalanceItem("US", "10.00")),
+                List.of(new BaccaratSdk.WalletBalanceItem("USD", "-1.00")),
+                List.of(new BaccaratSdk.WalletBalanceItem("USD", "10.00"), new BaccaratSdk.WalletBalanceItem("usd", "20.00")),
+                over64
+        );
+        for (List<BaccaratSdk.WalletBalanceItem> bl : badLists) {
+            boolean threw = false;
+            try {
+                BaccaratSdk.walletOk("t_bad", "p_mc", "USD", "100.00", 1763612000000L, bl);
+            } catch (BaccaratSdk.SdkException e) {
+                threw = "INVALID_ARGUMENT".equals(e.code);
+            }
+            checkEq(threw, true, "v170:badBalancesRejected");
+        }
+
+        String mcTok = "b2bt_v17_java_multicurrency_0123456789abcdef012345";
+        BaccaratSdk.InMemoryWallet mcWallet = new BaccaratSdk.InMemoryWallet();
+        mcWallet.addAccount("p_mc", "USD", "1000.00", 2, List.of(mcTok));
+        mcWallet.addCurrency("p_mc", "CNY", "7200.00", 2);
+        mcWallet.addCurrency("p_mc", "JPY", "50000", 0);
+        BaccaratSdk.WebhookDispatcher mcDisp = new BaccaratSdk.WebhookDispatcher(apiKey, secret, mcWallet);
+
+        Map<String, Object> mcBalReq = new LinkedHashMap<>();
+        mcBalReq.put("traceId", "t_j_mc_1"); mcBalReq.put("username", "p_mc"); mcBalReq.put("currency", "USD"); mcBalReq.put("token", mcTok);
+        byte[] mcBalBytes = JsonCodec.stringify(mcBalReq).getBytes(StandardCharsets.UTF_8);
+        Map<String, Object> mcBalResp = mcDisp.handle("/wallet/balance", apiKey, BaccaratSdk.signBody(mcBalBytes, secret), mcBalBytes);
+        checkEq(mcBalResp.get("status"), "SC_OK", "v170:mcBalStatus");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> mcBals = (List<Map<String, Object>>) ((Map<?, ?>) mcBalResp.get("data")).get("balances");
+        checkEq(mcBals.size(), 3, "v170:mcBalCount");
+        checkEq(mcBals.get(2).get("balance"), "50000", "v170:mcBalJpyInitial");
+
+        Map<String, Object> mcEurReq = new LinkedHashMap<>();
+        mcEurReq.put("traceId", "t_j_mc_2"); mcEurReq.put("username", "p_mc"); mcEurReq.put("currency", "EUR"); mcEurReq.put("token", mcTok);
+        byte[] mcEurBytes = JsonCodec.stringify(mcEurReq).getBytes(StandardCharsets.UTF_8);
+        checkEq(mcDisp.handle("/wallet/balance", apiKey, BaccaratSdk.signBody(mcEurBytes, secret), mcEurBytes).get("status"), "SC_WRONG_CURRENCY", "v170:mcEurWrongCur");
+
+        Map<String, Object> mcBetReq = new LinkedHashMap<>();
+        mcBetReq.put("traceId", "t_j_mc_bet"); mcBetReq.put("username", "p_mc"); mcBetReq.put("transactionId", "bet_j_mc_1");
+        mcBetReq.put("betId", "tkt_j_mc_1"); mcBetReq.put("externalTransactionId", "tkt_j_mc_1"); mcBetReq.put("roundId", "rnd_j_mc_1");
+        mcBetReq.put("amount", "1000"); mcBetReq.put("currency", "JPY"); mcBetReq.put("token", mcTok); mcBetReq.put("gameCode", "BACCARAT:T-A2");
+        byte[] mcBetBytes = JsonCodec.stringify(mcBetReq).getBytes(StandardCharsets.UTF_8);
+        Map<String, Object> mcBetResp = mcDisp.handle("/wallet/bet", apiKey, BaccaratSdk.signBody(mcBetBytes, secret), mcBetBytes);
+        checkEq(mcBetResp.get("status"), "SC_OK", "v170:mcBetStatus");
+        checkEq(((Map<?, ?>) mcBetResp.get("data")).get("balance"), "49000", "v170:mcBetBal");
+        checkEq(((Map<?, ?>) mcBetResp.get("data")).containsKey("balances"), false, "v170:mcBetOmitsBalances");
+
+        Map<String, Object> mcStlReq = new LinkedHashMap<>();
+        mcStlReq.put("traceId", "t_j_mc_stl"); mcStlReq.put("username", "p_mc"); mcStlReq.put("transactionId", "stl_j_mc_1");
+        mcStlReq.put("betId", "tkt_j_mc_1"); mcStlReq.put("externalTransactionId", "tkt_j_mc_1"); mcStlReq.put("roundId", "rnd_j_mc_1");
+        mcStlReq.put("betAmount", "1000"); mcStlReq.put("winAmount", "2000"); mcStlReq.put("effectiveTurnover", "1000");
+        mcStlReq.put("winLoss", "1000"); mcStlReq.put("jackpotAmount", "0"); mcStlReq.put("resultType", "WIN");
+        mcStlReq.put("isFreespin", 0); mcStlReq.put("isEndRound", 1); mcStlReq.put("currency", "JPY"); mcStlReq.put("token", mcTok);
+        mcStlReq.put("gameCode", "BACCARAT:T-A2"); mcStlReq.put("betTime", 1764200000100L);
+        byte[] mcStlBytes = JsonCodec.stringify(mcStlReq).getBytes(StandardCharsets.UTF_8);
+        Map<String, Object> mcStlResp = mcDisp.handle("/wallet/bet_result", apiKey, BaccaratSdk.signBody(mcStlBytes, secret), mcStlBytes);
+        checkEq(mcStlResp.get("status"), "SC_OK", "v170:mcStlStatus");
+        checkEq(((Map<?, ?>) mcStlResp.get("data")).get("balance"), "51000", "v170:mcStlBal");
+
+        Map<String, Object> mcBalAfter = mcDisp.handle("/wallet/balance", apiKey, BaccaratSdk.signBody(mcBalBytes, secret), mcBalBytes);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> mcBalsAfter = (List<Map<String, Object>>) ((Map<?, ?>) mcBalAfter.get("data")).get("balances");
+        checkEq(mcBalsAfter.get(2).get("balance"), "51000", "v170:mcBalJpyAfterSettle");
+
         System.out.println("JAVA 17 SDK: ALL TESTS PASSED");
     }
 

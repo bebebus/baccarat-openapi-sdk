@@ -862,6 +862,115 @@ try {
     foreach ($v16SeenTs as $idx => $ts) {
         assertEq((bool) preg_match('/^\d{13}$/', $ts), true, 'v16:seenTsFormat:' . $idx);
     }
+
+    // 10. v1.7.0 multi-currency wallet/balance data.balances[] & shared-token InMemoryWallet
+    $legacyOk = WalletResponse::ok('t_php_v17_legacy', 'p_mc', 'USD', '1000.00', 1763612000000);
+    assertEq(array_key_exists('balances', $legacyOk['data']), false, 'v17:legacyOmitsBalances');
+
+    $emptyOk = WalletResponse::ok('t_php_v17_empty', 'p_mc', 'USD', '1000.00', 1763612000000, []);
+    assertEq(array_key_exists('balances', $emptyOk['data']), false, 'v17:emptyOmitsBalances');
+
+    $multiOk = WalletResponse::ok('t_php_v17_multi', 'p_mc', 'USD', '1000.00', 1763612000000, [
+        ['currency' => ' usd ', 'balance' => '1000.00'],
+        ['currency' => 'cny', 'balance' => '7200.00'],
+        ['currency' => 'JPY', 'balance' => '150000'],
+    ]);
+    assertEq($multiOk['data']['balances'], [
+        ['currency' => 'USD', 'balance' => '1000.00'],
+        ['currency' => 'CNY', 'balance' => '7200.00'],
+        ['currency' => 'JPY', 'balance' => '150000'],
+    ], 'v17:multiBalancesNormalized');
+
+    $over64 = [];
+    for ($i = 0; $i < 65; $i++) {
+        $over64[] = [
+            'currency' => chr(65 + intdiv($i, 26)) . chr(65 + ($i % 26)) . 'A',
+            'balance' => '1.00',
+        ];
+    }
+    $expectInvalidArg(static fn() => WalletResponse::ok('t_bad', 'p_mc', 'USD', '100.00', 1763612000000, ['USD' => ['currency' => 'USD', 'balance' => '100.00']]), 'v17:nonListBalances');
+    $expectInvalidArg(static fn() => WalletResponse::ok('t_bad', 'p_mc', 'USD', '100.00', 1763612000000, [['currency' => 'US', 'balance' => '10.00']]), 'v17:shortCurrency');
+    $expectInvalidArg(static fn() => WalletResponse::ok('t_bad', 'p_mc', 'USD', '100.00', 1763612000000, [['currency' => 'USD', 'balance' => '-1.00']]), 'v17:negBalance');
+    $expectInvalidArg(static fn() => WalletResponse::ok('t_bad', 'p_mc', 'USD', '100.00', 1763612000000, [['currency' => 'USD', 'balance' => '10.00'], ['currency' => 'usd', 'balance' => '20.00']]), 'v17:dupCurrency');
+    $expectInvalidArg(static fn() => WalletResponse::ok('t_bad', 'p_mc', 'USD', '100.00', 1763612000000, $over64), 'v17:over64Balances');
+
+    $mcTok = 'b2bt_v17_php_multicurrency_0123456789abcdef0123456';
+    $mcWallet = new InMemoryWallet([
+        'p_mc' => [
+            'currency' => 'USD',
+            'balance' => '1000.00',
+            'exponent' => 2,
+            'tokens' => [$mcTok],
+            'extraBalances' => [['currency' => 'CNY', 'balance' => '7200.00', 'exponent' => 2]],
+        ],
+    ]);
+    $mcWallet->addCurrency('p_mc', 'JPY', '50000', 0);
+    $mcDisp = WebhookDispatcher::fromCredentials($apiKey, $secret, $mcWallet);
+    $callMc = static function (string $route, array $obj) use ($mcDisp, $apiKey, $secret): array {
+        $raw = json_encode($obj, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $out = $mcDisp->handle($route, $apiKey, Signing::signBody($raw, $secret), $raw);
+        assertEq($out['statusCode'], 200, 'v17:http200:' . $route);
+        return $out['body'];
+    };
+
+    $mcBal = $callMc('/wallet/balance', ['traceId' => 't_php_mc_1', 'username' => 'p_mc', 'currency' => 'USD', 'token' => $mcTok]);
+    assertEq($mcBal['status'], StatusCode::SC_OK, 'v17:mcBalStatus');
+    assertEq($mcBal['data']['balance'], '1000.00', 'v17:mcBalPrimary');
+    assertEq($mcBal['data']['balances'], [
+        ['currency' => 'USD', 'balance' => '1000.00'],
+        ['currency' => 'CNY', 'balance' => '7200.00'],
+        ['currency' => 'JPY', 'balance' => '50000'],
+    ], 'v17:mcBalArray');
+
+    $mcWrong = $callMc('/wallet/balance', ['traceId' => 't_php_mc_2', 'username' => 'p_mc', 'currency' => 'EUR', 'token' => $mcTok]);
+    assertEq($mcWrong['status'], StatusCode::SC_WRONG_CURRENCY, 'v17:mcWrongCur');
+
+    $mcBetJpy = $callMc('/wallet/bet', [
+        'traceId' => 't_php_mc_bet',
+        'transactionId' => 'bet_php_mc_jpy_1',
+        'betId' => 'tkt_php_mc_jpy_1',
+        'externalTransactionId' => 'tkt_php_mc_jpy_1',
+        'roundId' => 'rnd_php_mc_1',
+        'username' => 'p_mc',
+        'currency' => 'JPY',
+        'gameCode' => 'BACCARAT:T-A2',
+        'amount' => '1000',
+        'token' => $mcTok,
+    ]);
+    assertEq($mcBetJpy['status'], StatusCode::SC_OK, 'v17:mcBetStatus');
+    assertEq($mcBetJpy['data']['balance'], '49000', 'v17:mcBetBal');
+    assertEq(array_key_exists('balances', $mcBetJpy['data']), false, 'v17:mcBetOmitsBalances');
+
+    $mcStlJpy = $callMc('/wallet/bet_result', [
+        'traceId' => 't_php_mc_stl',
+        'transactionId' => 'stl_php_mc_jpy_1',
+        'betId' => 'tkt_php_mc_jpy_1',
+        'externalTransactionId' => 'tkt_php_mc_jpy_1',
+        'roundId' => 'rnd_php_mc_1',
+        'username' => 'p_mc',
+        'currency' => 'JPY',
+        'gameCode' => 'BACCARAT:T-A2',
+        'betAmount' => '1000',
+        'winAmount' => '2000',
+        'effectiveTurnover' => '1000',
+        'winLoss' => '1000',
+        'jackpotAmount' => '0',
+        'resultType' => 'WIN',
+        'isFreespin' => 0,
+        'isEndRound' => 1,
+        'betTime' => 1763612001000,
+    ]);
+    assertEq($mcStlJpy['status'], StatusCode::SC_OK, 'v17:mcStlStatus');
+    assertEq($mcStlJpy['data']['balance'], '51000', 'v17:mcStlBal');
+
+    $mcBalAfter = $callMc('/wallet/balance', ['traceId' => 't_php_mc_3', 'username' => 'p_mc', 'currency' => 'CNY', 'token' => $mcTok]);
+    assertEq($mcBalAfter['status'], StatusCode::SC_OK, 'v17:mcBalAfterStatus');
+    assertEq($mcBalAfter['data']['balance'], '7200.00', 'v17:mcBalAfterCny');
+    assertEq($mcBalAfter['data']['balances'], [
+        ['currency' => 'USD', 'balance' => '1000.00'],
+        ['currency' => 'CNY', 'balance' => '7200.00'],
+        ['currency' => 'JPY', 'balance' => '51000'],
+    ], 'v17:mcBalAfterArray');
 } finally {
     restore_error_handler();
 }
